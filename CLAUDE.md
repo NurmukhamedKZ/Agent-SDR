@@ -1,20 +1,91 @@
+# CLAUDE.md
 
-## Skill routing
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-When the user's request matches an available skill, ALWAYS invoke it using the Skill
-tool as your FIRST action. Do NOT answer directly, do NOT use other tools first.
-The skill has specialized workflows that produce better results than ad-hoc answers.
+## Project Overview
 
-Key routing rules:
-- Product ideas, "is this worth building", brainstorming → invoke office-hours
-- Bugs, errors, "why is this broken", 500 errors → invoke investigate
-- Ship, deploy, push, create PR → invoke ship
-- QA, test the site, find bugs → invoke qa
-- Code review, check my diff → invoke review
-- Update docs after shipping → invoke document-release
-- Weekly retro → invoke retro
-- Design system, brand → invoke design-consultation
-- Visual audit, design polish → invoke design-review
-- Architecture review → invoke plan-eng-review
-- Save progress, checkpoint, resume → invoke checkpoint
-- Code quality, health check → invoke health
+AI SDR (Sales Development Representative) agent for B2B outbound in CIS markets (Kazakhstan, Russia). Finds leads via Telegram channels and 2GIS, generates personalized messages in Russian/Kazakh, and (in v2) qualifies responses. Operated via human-in-the-loop approval before sending.
+
+## Commands
+
+```bash
+# Install dependencies
+uv sync
+
+# Run the pipeline (entry point TBD in app/main.py)
+uv run python -m app.main
+
+# Run tests
+uv run pytest tests/
+
+# Run a single test file
+uv run pytest tests/test_scout.py
+
+# Run LLM evals (manually, before Week 5 and Week 7)
+uv run python evals/run_evals.py
+```
+
+## Architecture
+
+### Agent Pipeline (LangGraph)
+
+The core is a sequential LangGraph pipeline in `app/graph/pipeline.py`:
+
+```
+scout_node → writer_node → [qualifier_node v2] → human escalation
+```
+
+`SDRState` (TypedDict with Pydantic models) flows through all nodes. All nodes **must be `async def`** — Telethon is an asyncio library and will not work in sync nodes.
+
+- **Scout** (`app/agents/scout.py`): Reads public Telegram channels via Telethon + 2GIS API → produces `list[Lead]`
+- **Writer** (`app/agents/writer.py`): Calls Claude Sonnet API with RU/KZ prompts → produces `list[Message]`
+- **Qualifier** (`app/agents/qualifier.py`): v2 (Week 7+), Claude Haiku classifies replies as `interested / not_interested / question`
+
+### Critical Telegram Architecture Rule
+
+**Telethon MTProto (personal account) for everything.** Bot API is NOT used anywhere. Bot API cannot read replies to messages sent from a personal account — mixing the two breaks the architecture. One `TelegramClient(StringSession(...))` per `sender_account`, created/connected/disconnected per pipeline run in a `finally` block.
+
+### Telethon Session Persistence
+
+StringSession is stored in PostgreSQL (not a file) — Railway restarts containers on every deploy, which would lose a file-based session. Pattern:
+
+```python
+session_str = await db.fetchval("SELECT session FROM accounts WHERE phone=$1", phone)
+client = TelegramClient(StringSession(session_str), api_id, api_hash)
+await client.connect()
+```
+
+### State Schema
+
+Defined in `app/graph/pipeline.py`. Use **Pydantic `BaseModel`** for `Lead`, `Message`, `Response` (not `@dataclass`) — LangGraph checkpointing serializes state to JSON; `@dataclass` causes `TypeError`. `SDRState` itself is a `TypedDict`.
+
+### Error Handling
+
+Per-lead `try/except` in every node. Errors go to `state.errors`, pipeline continues. Telethon-specific exceptions to catch: `FloodWaitError`, `PhoneNumberBannedError`, `AuthKeyError` → append to `state.errors` + send Telegram notification to founder.
+
+### Scheduler
+
+`app/scheduler/weekly.py`: APScheduler `AsyncIOScheduler`. On startup, loads all `active=True` customers from PostgreSQL and registers weekly jobs — this is the recovery mechanism for Railway restarts (not just initial setup).
+
+### Human-in-the-Loop Approval
+
+`app/approval/` handles the v1 flow: Writer outputs draft messages → human approves → `sender.py` sends via Telethon.
+
+## Key Design Decisions
+
+- **LangGraph, not CrewAI** — single orchestrator choice
+- **claude-sonnet-4-6** for Writer, **claude-haiku-4-5-20251001** for Qualifier (5x cost difference)
+- **PostgreSQL** with `customer_id` isolation on every query; batch dedup: `WHERE handle = ANY($1)` (not N+1)
+- **No dashboard in v1** — CLI/console output until 3 paying customers
+- **No LinkedIn** in v1 — Scout uses only Telegram channels + 2GIS
+- **WhatsApp** deferred to Week 9+ (2–4 week verification process)
+
+## Deployment
+
+Railway (auto-deploy from `main` branch). CI gate: `.github/workflows/ci.yml` runs `pytest tests/` on every push — Railway only deploys if CI passes.
+
+## Eval Thresholds
+
+- `evals/writer_ru_20.json`: 17/20 messages must contain all expected elements
+- `evals/writer_kz_20.json`: 15/20 (Kazakh is weaker in Claude — verify before Week 5)
+- `evals/qualifier_intents_30.json`: 27/30 (90%+ accuracy — fix prompts before Week 7 if below)
