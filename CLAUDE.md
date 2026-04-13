@@ -12,8 +12,14 @@ AI SDR (Sales Development Representative) agent for B2B outbound in CIS markets 
 # Install dependencies
 uv sync
 
-# Run the pipeline (entry point TBD in app/main.py)
-uv run python -m app.main
+# Run the Telegram config bot (channel picker UI)
+uv run python -m app.bot.main
+
+# Run the pipeline (entry point TBD — app/main.py is currently empty)
+# uv run python -m app.main
+
+# Generate a Telethon StringSession (interactive, run once)
+uv run python scripts/generate_session.py
 
 # Run tests
 uv run pytest tests/
@@ -38,7 +44,7 @@ scout_node → writer_node → [qualifier_node v2] → human escalation
 `SDRState` (TypedDict with Pydantic models) flows through all nodes. All nodes **must be `async def`** — Telethon is an asyncio library and will not work in sync nodes.
 
 - **Scout** (`app/agents/scout.py`): Reads public Telegram channels via Telethon + 2GIS API → produces `list[Lead]`
-- **Writer** (`app/agents/writer.py`): Calls Claude Sonnet API with RU/KZ prompts → produces `list[Message]`
+- **Writer** (`app/agents/writer.py`): **Currently a stub** (sets `stage = "done"`). Full Claude Sonnet implementation planned for Week 5–6.
 - **Qualifier** (`app/agents/qualifier.py`): v2 (Week 7+), Claude Haiku classifies replies as `interested / not_interested / question`
 
 ### Critical Telegram Architecture Rule
@@ -67,9 +73,19 @@ Per-lead `try/except` in every node. Errors go to `state.errors`, pipeline conti
 
 `app/scheduler/weekly.py`: APScheduler `AsyncIOScheduler`. On startup, loads all `active=True` customers from PostgreSQL and registers weekly jobs — this is the recovery mechanism for Railway restarts (not just initial setup).
 
+### Telegram Config Bot (`app/bot/`)
+
+Separate aiogram bot (long-polling) for operator setup — not part of the outreach pipeline. Entry: `app/bot/main.py`. Key flow:
+
+- `/channels` — fetches all joined channels from the Telethon personal account, displays paginated inline keyboard with ✅/⬜ toggles and search
+- Selected channels are persisted to `local/channels.json` as `{"target_channels": ["@ch1", ...]}`
+- FSM states: `ChannelPicker.browsing` / `ChannelPicker.searching` (aiogram FSM, `MemoryStorage`)
+
+Requires `TELEGRAM_BOT_TOKEN` (aiogram) + `TELEGRAM_SESSION` (Telethon, for fetching the channel list).
+
 ### Human-in-the-Loop Approval
 
-`app/approval/` handles the v1 flow: Writer outputs draft messages → human approves → `sender.py` sends via Telethon.
+`app/approval/` handles the v1 flow: Writer outputs draft messages → human approves → `sender.py` sends via Telethon. Currently stubbed.
 
 ## Key Design Decisions
 
