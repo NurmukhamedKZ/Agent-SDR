@@ -27,25 +27,41 @@ def invoke_per_message(message: str, group: str) -> dict:
 
 
 @tool
-async def get_channels():
+async def get_channels() -> list[str]:
     """Use get_channels to get all the channels that the user follows"""
     client = TelegramClient(StringSession(config.telegram_session), config.telegram_api_id, config.telegram_api_hash)
     await client.connect()
+    channels = []
     try:
         async for dialog in client.iter_dialogs():
             entity = dialog.entity
             if hasattr(entity, 'broadcast') and entity.broadcast:
-                print(f"Channel: {dialog.name} | id: {entity.id} | username: {getattr(entity, 'username', None)}")
-            if hasattr(entity, 'megagroup') and entity.megagroup:
-                print(f"Supergroup: {dialog.name} | id: {entity.id}")
+                channels.append(f"Channel: {dialog.name} | id: {entity.id} | username: {getattr(entity, 'username', None)}")
+        return channels
+    except Exception as e:
+        return channels.append(f"Error: {e}")
     finally:
         await client.disconnect()
-    
-
-
 
 @tool
-async def read_channel_posts(channel_id: int, limit: int = 10):
+async def get_groups() -> list[str]:
+    """Use get_groups to get all the groups where the user is a member"""
+    client = TelegramClient(StringSession(config.telegram_session), config.telegram_api_id, config.telegram_api_hash)
+    await client.connect()
+    groups = []
+    try:
+        async for dialog in client.iter_dialogs():
+            entity = dialog.entity
+            if hasattr(entity, 'megagroup') and entity.megagroup:
+                groups.append(f"Supergroup: {dialog.name} | id: {entity.id}")
+        return groups
+    except Exception as e:
+        return groups.append(f"Error: {e}")
+    finally:
+        await client.disconnect()
+
+@tool
+async def read_channel_posts(channel_id: int, limit: int = 10) -> str:
     """Use read_channel_posts to get the posts with comments for one channel"""
     from telethon.tl.functions.messages import GetRepliesRequest
 
@@ -84,5 +100,21 @@ async def read_channel_posts(channel_id: int, limit: int = 10):
                     print(f"    [{comment.date}] {sender}: {text}")
             except Exception as e:
                 print(f"  (could not fetch comments: {e})")
+    finally:
+        await client.disconnect()
+
+
+async def read_group_messages(group_id: int, limit: int = 500) -> str:
+    """Use read_group_messages to read the last (limit) messages for a group """
+    client = TelegramClient(StringSession(config.telegram_session), config.telegram_api_id, config.telegram_api_hash)
+    await client.connect()
+    try:
+        entity = await client.get_entity(types.PeerChannel(group_id))
+        messages = []
+        async for message in client.iter_messages(entity, limit=limit):
+            messages.append(message)
+        messages.reverse()
+        for msg in messages:
+            print(f"[{msg.date}] {msg.sender_id}: {msg.text}")
     finally:
         await client.disconnect()
