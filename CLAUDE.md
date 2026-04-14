@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+ALWAYS use context7 to get the actual documentation when you write any code in LangChain/LangGraph
+
 ## Project Overview
 
 AI SDR (Sales Development Representative) agent for B2B outbound in CIS markets (Kazakhstan, Russia). Finds leads via Telegram channels and 2GIS, generates personalized messages in Russian/Kazakh, and (in v2) qualifies responses. Operated via human-in-the-loop approval before sending.

@@ -1,18 +1,16 @@
 """Common bot commands: /start, /help, /status."""
-import json
 import logging
-from pathlib import Path
 
 from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
 
 from app.config import get_config
+from app.db.repository import get_customer_channels
+from app.db.session import get_session_factory
 
 logger = logging.getLogger(__name__)
 router = Router(name="common")
-
-_CONFIG_FILE = Path("local/channels.json")
 
 
 @router.message(Command("start"))
@@ -21,9 +19,10 @@ async def cmd_start(message: Message) -> None:
         "👋 <b>SDR Agent — панель управления</b>\n\n"
         "Команды:\n"
         "  /channels — выбрать каналы для мониторинга\n"
+        "  /scout    — запустить Scout Agent (найти лиды)\n"
         "  /status   — текущая конфигурация\n"
         "  /help     — справка\n\n"
-        "Начни с <b>/channels</b> чтобы указать, где агент будет искать лиды.",
+        "Начни с <b>/channels</b> → потом <b>/scout</b>.",
         parse_mode="HTML",
     )
 
@@ -32,29 +31,39 @@ async def cmd_start(message: Message) -> None:
 async def cmd_help(message: Message) -> None:
     await message.answer(
         "<b>Как это работает:</b>\n\n"
-        "1. /channels → выбери Telegram-каналы\n"
-        "2. Агент читает последние 50 сообщений в каждом канале\n"
-        "3. Claude генерирует персонализированные сообщения для найденных компаний\n"
-        "4. Ты одобряешь → агент отправляет\n\n"
-        "<b>Источники лидов:</b> публичные Telegram-каналы (@it_almaty, @saas_kz и т.д.)\n"
-        "<b>Язык:</b> русский / казахский\n"
-        "<b>Rate limit:</b> 1 канал / 3 сек (защита от бана)",
+        "1. /channels → выбери Telegram-каналы для мониторинга\n"
+        "2. /scout → агент читает последние 50 сообщений из каждого канала\n"
+        "   — Извлекает компании по @handle, юридической форме (ТОО/ООО) и ключевым словам\n"
+        "   — Сохраняет новые лиды в БД (дедупликация автоматически)\n"
+        "3. Writer Agent (Week 5–6) сгенерирует персонализированные сообщения\n"
+        "4. Ты одобряешь → агент отправляет через Telethon\n\n"
+        "<b>Rate limit:</b> 3 сек/канал (защита от бана Telegram)",
         parse_mode="HTML",
     )
 
 
 @router.message(Command("status"))
 async def cmd_status(message: Message) -> None:
-    if _CONFIG_FILE.exists():
-        data = json.loads(_CONFIG_FILE.read_text())
-        channels = data.get("target_channels", [])
-    else:
-        channels = []
+    config = get_config()
+    try:
+        async with get_session_factory()() as session:
+            channels = await get_customer_channels(session, config.customer_id)
+    except Exception as exc:
+        await message.answer(f"❌ Ошибка подключения к БД: <code>{exc}</code>", parse_mode="HTML")
+        return
 
     if channels:
         ch_list = "\n".join(f"  • {ch}" for ch in channels)
-        text = f"<b>Активные каналы для мониторинга ({len(channels)}):</b>\n{ch_list}"
+        text = (
+            f"<b>Конфигурация (customer: <code>{config.customer_id[:8]}...</code>)</b>\n\n"
+            f"<b>Каналы для мониторинга ({len(channels)}):</b>\n{ch_list}\n\n"
+            f"Команды: /channels · /scout"
+        )
     else:
-        text = "⚠️ Каналы не выбраны. Используй /channels чтобы добавить."
+        text = (
+            f"<b>Конфигурация (customer: <code>{config.customer_id[:8]}...</code>)</b>\n\n"
+            "⚠️ Каналы не выбраны.\n"
+            "Используй /channels чтобы добавить каналы для мониторинга."
+        )
 
     await message.answer(text, parse_mode="HTML")

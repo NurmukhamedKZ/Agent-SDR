@@ -8,13 +8,15 @@ Required env vars:
     ANTHROPIC_API_KEY    — Claude API key
     FOUNDER_CHAT_ID      — Telegram user ID for escalation alerts (integer)
 
+Required env vars (continued):
+    DATABASE_URL         — PostgreSQL DSN, e.g. postgresql://user:pass@host/db
+
 Optional env vars:
-    DATABASE_URL         — PostgreSQL DSN (not used in v1)
+    CUSTOMER_ID          — UUID for the single tenant (default: 00000000-0000-0000-0000-000000000001)
     TWOGIS_API_KEY       — 2GIS API key for Scout v2
 
-Customer env vars (v1, single-tenant):
+Customer env vars (v1, single-tenant — used as fallback when DB is empty):
     CUSTOMER_ICP_DESCRIPTION
-    CUSTOMER_TARGET_CHANNELS   — comma-separated: "@it_almaty,@saas_kz"
     CUSTOMER_LANGUAGE          — "ru" | "kz" | "ru+kz"
     CUSTOMER_SENDER_ACCOUNT    — phone number, e.g. "+77001234567"
     CUSTOMER_CALENDLY_URL
@@ -60,7 +62,11 @@ class AppConfig:
         self.telegram_api_hash: str = os.environ["TELEGRAM_API_HASH"]
         self.telegram_session: str = os.environ["TELEGRAM_SESSION"]
         self.anthropic_api_key: str = os.environ["ANTHROPIC_API_KEY"]
-        self.database_url: str = os.environ.get("DATABASE_URL", "")
+        self.openai_api_key: str = os.environ["OPENAI_API_KEY"]
+        self.database_url: str = os.environ["DATABASE_URL"]
+        self.customer_id: str = os.environ.get(
+            "CUSTOMER_ID", "00000000-0000-0000-0000-000000000001"
+        )
         self.founder_chat_id: int = int(os.environ.get("FOUNDER_CHAT_ID", "0"))
         self.twogis_api_key: str | None = os.environ.get("TWOGIS_API_KEY")
         self.bot_token: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")

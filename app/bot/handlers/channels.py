@@ -5,7 +5,7 @@ Channel picker flow.
   → Telethon fetches all joined channels/groups from the personal account
   → Paginated inline keyboard with ✅/⬜ toggles
   → User can search by typing after pressing "🔍 Поиск"
-  → "💾 Сохранить" writes selected channels to local/channels.json
+  → "💾 Сохранить" persists selected channels to PostgreSQL (customers.target_channels)
 
 FSM data stored in state.data:
   channels   list[dict]  — full channel list [{username, title, selected}]
@@ -13,9 +13,7 @@ FSM data stored in state.data:
   search     str         — active search filter (empty = all)
   msg_id     int         — ID of the picker message (for editing)
 """
-import json
 import logging
-from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -28,11 +26,11 @@ from telethon.tl.types import Channel, Chat
 from app.bot.keyboards.channel_picker import channel_list_keyboard
 from app.bot.states import ChannelPicker
 from app.config import get_config
+from app.db.repository import get_customer_channels, set_customer_channels
+from app.db.session import get_session_factory
 
 logger = logging.getLogger(__name__)
 router = Router(name="channels")
-
-_CONFIG_FILE = Path("local/channels.json")
 
 
 # ── /channels entry point ─────────────────────────────────────────────────────
@@ -59,8 +57,9 @@ async def cmd_channels(message: Message, state: FSMContext) -> None:
         )
         return
 
-    # Pre-select channels that are already in config
-    saved = _load_saved_channels()
+    # Pre-select channels that are already saved in the DB
+    config = get_config()
+    saved = await _load_saved_channels(config.customer_id)
     for ch in channels:
         ch["selected"] = ch["username"] in saved
 
@@ -171,7 +170,9 @@ async def cb_save(callback: CallbackQuery, state: FSMContext) -> None:
     channels: list[dict] = data["channels"]
     selected = [f"@{ch['username']}" for ch in channels if ch["selected"] and ch["username"]]
 
-    _save_channels(selected)
+    config = get_config()
+    async with get_session_factory()() as session:
+        await set_customer_channels(session, config.customer_id, selected)
 
     await callback.message.edit_text(
         f"✅ <b>Сохранено {len(selected)} каналов:</b>\n"
@@ -232,21 +233,15 @@ async def _fetch_joined_channels() -> list[dict]:
 
 # ── Persistence helpers ───────────────────────────────────────────────────────
 
-def _load_saved_channels() -> set[str]:
-    """Return the set of @usernames currently saved in local/channels.json."""
-    if not _CONFIG_FILE.exists():
-        return set()
+async def _load_saved_channels(customer_id: str) -> set[str]:
+    """Return the set of usernames (without @) currently saved in PostgreSQL."""
     try:
-        data = json.loads(_CONFIG_FILE.read_text())
-        return {ch.lstrip("@") for ch in data.get("target_channels", [])}
-    except Exception:
+        async with get_session_factory()() as session:
+            channels = await get_customer_channels(session, customer_id)
+        return {ch.lstrip("@") for ch in channels}
+    except Exception as exc:
+        logger.error("Failed to load saved channels from DB: %s", exc)
         return set()
-
-
-def _save_channels(channels: list[str]) -> None:
-    """Persist selected channels to local/channels.json."""
-    _CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _CONFIG_FILE.write_text(json.dumps({"target_channels": channels}, ensure_ascii=False, indent=2))
 
 
 # ── UI helpers ────────────────────────────────────────────────────────────────

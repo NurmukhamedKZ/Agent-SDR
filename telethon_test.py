@@ -7,6 +7,10 @@ import os
 
 load_dotenv()
 
+from app.config import get_config
+
+config = get_config()
+
 TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID"))
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 TELEGRAM_SESSION = os.getenv("TELEGRAM_SESSION")
@@ -33,11 +37,12 @@ async def main():
     finally:
         await client.disconnect()
 
-async def read_channel_posts(channel_id: int, limit: int = 10):
+async def read_channel_posts(channel_id: int, limit: int = 10) -> str:
     from telethon.tl.functions.messages import GetRepliesRequest
 
     client = TelegramClient(StringSession(TELEGRAM_SESSION), TELEGRAM_API_ID, TELEGRAM_API_HASH)
     await client.connect()
+    lines = []
     try:
         entity = await client.get_entity(types.PeerChannel(channel_id))
         posts = []
@@ -45,11 +50,11 @@ async def read_channel_posts(channel_id: int, limit: int = 10):
             posts.append(msg)
 
         for post in reversed(posts):
-            print(f"\n--- Post {post.id} [{post.date}] ---")
-            print(post.text or "(no text)")
+            lines.append(f"\n--- Post {post.id} [{post.date}] ---")
+            lines.append(post.text or "(no text)")
 
             if not post.replies or post.replies.replies == 0:
-                print("  (no comments)")
+                lines.append("  (no comments)")
                 continue
 
             try:
@@ -64,15 +69,16 @@ async def read_channel_posts(channel_id: int, limit: int = 10):
                     min_id=0,
                     hash=0,
                 ))
-                print(f"    {len(replies.messages)} comment(s):")
+                lines.append(f"    {len(replies.messages)} comment(s):")
                 for comment in replies.messages[::-1]:
                     sender = comment.sender_id
                     text = comment.message or "(media/sticker)"
-                    print(f"    [{comment.date}] {sender}: {text}")
+                    lines.append(f"    [{comment.date}] {sender}: {text}")
             except Exception as e:
-                print(f"  (could not fetch comments: {e})")
+                lines.append(f"  (could not fetch comments: {e})")
     finally:
         await client.disconnect()
+    return "\n".join(lines)
 
 async def list_channels():
     client = TelegramClient(StringSession(TELEGRAM_SESSION), TELEGRAM_API_ID, TELEGRAM_API_HASH)
@@ -102,6 +108,26 @@ async def fetch_history(group_id: int = 2557404694, limit: int = 500):
     finally:
         await client.disconnect()
 
+async def read_group_messages(group_id: int, limit: int = 100) -> str:
+    """Use read_group_messages to read the last (limit) messages for a group """
+    print(f"TOOL USED: Read_group_messages - {group_id=} - {limit=}")
+    client = TelegramClient(StringSession(config.telegram_session), config.telegram_api_id, config.telegram_api_hash)
+    await client.connect()
+    lines = []
+    try:
+        entity = await client.get_entity(types.PeerChannel(group_id))
+        messages = []
+        async for message in client.iter_messages(entity, limit=limit):
+            messages.append(message)
+        messages.reverse()
+        for msg in messages:
+            lines.append(f"[{msg.date}] {msg.username}: {msg.text}")
+    except Exception as e:
+        return lines.append(f"Error: {e}")
+    finally:
+        await client.disconnect()
+    print(lines)
+    return "\n".join(lines)
 
 if __name__ == "__main__":
-    asyncio.run(read_channel_posts(-1001846371414))
+    asyncio.run(read_group_messages(-1001846371414))

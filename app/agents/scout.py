@@ -35,6 +35,8 @@ from telethon.sessions import StringSession
 from telethon.tl.types import Message as TLMessage
 
 from app.config import CustomerConfig, get_config
+from app.db.repository import get_customer_channels
+from app.db.session import get_session_factory
 from app.graph.pipeline import Lead, SDRState
 
 logger = logging.getLogger(__name__)
@@ -55,7 +57,7 @@ async def scout_node(state: SDRState) -> SDRState:
     with whatever leads were successfully collected.
     """
     config = get_config()
-    customer_config = _load_customer_config(state["customer_id"])
+    customer_config = await _load_customer_config(state["customer_id"])
 
     # In-memory dedup: handles already present in state from previous runs
     existing_handles: set[str] = {
@@ -325,24 +327,38 @@ async def _alert_founder(
         logger.error("Failed to send founder alert: %s", exc)
 
 
-# ── Customer config loader (v1: env-based) ────────────────────────────────────
+# ── Customer config loader ────────────────────────────────────────────────────
 
-def _load_customer_config(customer_id: str) -> CustomerConfig:
+async def _load_customer_config(customer_id: str) -> CustomerConfig:
     """
-    v1: Load CustomerConfig from environment variables.
-    v2 (Week 5+): SELECT * FROM customers WHERE customer_id = $1
+    Load CustomerConfig from PostgreSQL (target_channels) with env fallback
+    for fields not yet in the DB (icp_description, language, etc.).
+
+    target_channels come from DB so the operator can update them via the bot
+    without redeploying. Other fields stay in env for now (v1 single-tenant).
     """
+    db_channels: list[str] = []
+    try:
+        async with get_session_factory()() as session:
+            db_channels = await get_customer_channels(session, customer_id)
+    except Exception as exc:
+        logger.warning("Could not load channels from DB, falling back to env: %s", exc)
+
+    if not db_channels:
+        # Fallback: read from env (useful for local dev without DB)
+        db_channels = [
+            ch.strip()
+            for ch in os.environ.get("CUSTOMER_TARGET_CHANNELS", "@it_almaty,@saas_kz").split(",")
+            if ch.strip()
+        ]
+
     return CustomerConfig(
         customer_id=customer_id,
         icp_description=os.environ.get(
             "CUSTOMER_ICP_DESCRIPTION",
             "SaaS и IT компании в Алматы и Астане, 10-50 сотрудников, B2B",
         ),
-        target_channels=[
-            ch.strip()
-            for ch in os.environ.get("CUSTOMER_TARGET_CHANNELS", "@it_almaty,@saas_kz").split(",")
-            if ch.strip()
-        ],
+        target_channels=db_channels,
         language=os.environ.get("CUSTOMER_LANGUAGE", "ru"),
         sender_account=os.environ.get("CUSTOMER_SENDER_ACCOUNT", ""),
         calendly_url=os.environ.get("CUSTOMER_CALENDLY_URL", ""),
