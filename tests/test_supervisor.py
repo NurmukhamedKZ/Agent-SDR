@@ -112,3 +112,13 @@ async def test_supervisor_node_passes_snapshot_to_llm():
     assert snapshot["iteration"] == 1
     assert snapshot["previous_retry_count"] == 0
     assert "some error" in snapshot["errors"]
+
+
+@pytest.mark.asyncio
+async def test_scout_node_accepts_instructions():
+    """scout_node accepts an instructions parameter without breaking."""
+    from app.agents.scout import scout_node
+    import inspect
+    sig = inspect.signature(scout_node)
+    assert "instructions" in sig.parameters
+    assert sig.parameters["instructions"].default == ""

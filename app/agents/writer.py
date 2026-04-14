@@ -7,6 +7,6 @@ Full implementation planned for Week 5-6.
 from app.graph.pipeline import SDRState
 
 
-async def writer_node(state: SDRState) -> SDRState:
+async def writer_node(state: SDRState, instructions: str = "") -> SDRState:
     state["stage"] = "done"
     return state

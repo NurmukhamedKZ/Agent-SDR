@@ -81,7 +81,7 @@ SYSTEM_PROMPT = """Ты — AI-скаут для B2B продаж на рынк�
 
 # ── LangGraph node ─────────────────────────────────────────────────────────────
 
-async def scout_node(state: SDRState) -> SDRState:
+async def scout_node(state: SDRState, instructions: str = "") -> SDRState:
     """
     LangGraph node. Populates state["leads"] via an LLM agent with structured output.
 
@@ -94,8 +94,9 @@ async def scout_node(state: SDRState) -> SDRState:
         "CUSTOMER_ICP_DESCRIPTION",
         "SaaS и IT компании в Алматы и Астане, 10-50 сотрудников, B2B",
     )
+    extra = f"\nДополнительные инструкции от супервизора: {instructions}" if instructions else ""
     user_prompt = (
-        f"Найди 10 B2B лидов по следующему описанию целевой аудитории: {icp_description}"
+        f"Найди 10 B2B лидов по следующему описанию целевой аудитории: {icp_description}{extra}"
     )
 
     try:
