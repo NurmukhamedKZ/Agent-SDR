@@ -1,5 +1,7 @@
+import json
 import pytest
 from pydantic import ValidationError
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.agents.supervisor import SupervisorDecision
 
@@ -39,10 +41,6 @@ def test_supervisor_decision_all_actions():
         assert d.next_action == action
 
 
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
-
-
 def _make_state(
     leads: int = 0,
     messages: int = 0,
@@ -79,7 +77,7 @@ async def test_supervisor_node_returns_decision():
         MockChat.return_value.with_structured_output.return_value = mock_model
 
         from app.agents.supervisor import supervisor_node
-        decision = await supervisor_node(state, iteration=0)
+        decision = await supervisor_node(state, iteration=0, previous_retry_count=0)
 
     assert decision.next_action == "scout"
     assert decision.reason == "No leads yet"
@@ -112,4 +110,5 @@ async def test_supervisor_node_passes_snapshot_to_llm():
     snapshot = json.loads(human_content)
     assert snapshot["leads_count"] == 3
     assert snapshot["iteration"] == 1
+    assert snapshot["previous_retry_count"] == 0
     assert "some error" in snapshot["errors"]

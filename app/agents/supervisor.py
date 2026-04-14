@@ -62,15 +62,21 @@ Examples:
 """
 
 
-async def supervisor_node(state: SDRState, iteration: int) -> SupervisorDecision:
+async def supervisor_node(state: SDRState, iteration: int, previous_retry_count: int = 0) -> SupervisorDecision:
     """
     Single LLM call that reads SDRState and returns the next pipeline action.
     Not an agent loop — one inference per iteration.
+
+    Exceptions propagate to the caller (run_pipeline executor). Unlike regular
+    pipeline nodes, the supervisor does not catch its own errors — an LLM failure
+    here is a critical fault that should crash the iteration and be handled by
+    the executor.
     """
     config = get_config()
 
     snapshot = {
         "iteration": iteration,
+        "previous_retry_count": previous_retry_count,
         "stage": state["stage"],
         "leads_count": len(state["leads"]),
         "messages_count": len(state["messages"]),
