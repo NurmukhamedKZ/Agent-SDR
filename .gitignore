@@ -12,3 +12,6 @@ wheels/
 # Secrets — never commit
 .env
 *.session
+
+# Git worktrees
+.worktrees/
