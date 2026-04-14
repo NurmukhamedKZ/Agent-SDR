@@ -38,11 +38,17 @@ ERROR PATHS (all nodes):
   DB connection fail                      → raise (crash + Railway auto-restart)
 ══════════════════════════════════════════════════════════════════
 """
+import logging
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel
 from typing_extensions import TypedDict
+
+logger = logging.getLogger(__name__)
+
+MAX_ITERATIONS = 10
+MAX_ERRORS = 5
 
 
 # ── Pydantic models (LangGraph-serializable via JSON) ─────────────────────────
@@ -79,26 +85,90 @@ class SDRState(TypedDict):
     stage: Literal["scout", "write", "qualify", "done"]
 
 
-# ── Graph construction ────────────────────────────────────────────────────────
+# ── Module-level references (populated lazily to avoid circular imports) ──────
+# These None sentinels exist so that unittest.mock.patch can find and replace
+# them by name. run_pipeline populates them on first call if still None.
 
-def build_pipeline():
+supervisor_node = None  # app.agents.supervisor.supervisor_node
+scout_node = None       # app.agents.scout.scout_node
+writer_node = None      # app.agents.writer.writer_node
+qualifier_node = None   # app.agents.qualifier.qualifier_node
+notify_founder = None   # app.utils.notify.notify_founder
+
+
+def _load_dependencies():
+    """Lazily import agent functions to break circular import cycle."""
+    import sys
+    module = sys.modules[__name__]
+    if module.supervisor_node is None:
+        from app.agents.supervisor import supervisor_node as _sv
+        from app.agents.scout import scout_node as _sc
+        from app.agents.writer import writer_node as _wr
+        from app.agents.qualifier import qualifier_node as _ql
+        from app.utils.notify import notify_founder as _nf
+        module.supervisor_node = _sv
+        module.scout_node = _sc
+        module.writer_node = _wr
+        module.qualifier_node = _ql
+        module.notify_founder = _nf
+
+
+# ── Pipeline runner ───────────────────────────────────────────────────────────
+
+async def run_pipeline(customer_id: str) -> SDRState:
     """
-    Build and compile the LangGraph SDR pipeline.
+    Execute the SDR pipeline for a single customer.
 
-    Imports are deferred to avoid circular imports between pipeline.py
-    and the agent modules that import SDRState from this file.
+    A supervisor decides the next action each iteration.
+    Hard caps: MAX_ITERATIONS=10, MAX_ERRORS=5.
+
+    Dependencies are loaded lazily via _load_dependencies() to prevent
+    circular imports — agent modules import SDRState from this file.
+    When running under tests, patch("app.graph.pipeline.X") replaces the
+    module-level sentinels before _load_dependencies() can overwrite them.
     """
-    from langgraph.graph import StateGraph, END
-    from app.agents.scout import scout_node
-    from app.agents.writer import writer_node
+    import sys
+    _module = sys.modules[__name__]
+    _load_dependencies()
 
-    graph = StateGraph(SDRState)
+    state: SDRState = {
+        "customer_id": customer_id,
+        "leads": [],
+        "messages": [],
+        "responses": [],
+        "errors": [],
+        "stage": "scout",
+    }
 
-    graph.add_node("scout", scout_node)
-    graph.add_node("writer", writer_node)
+    previous_retry_count = 0
 
-    graph.set_entry_point("scout")
-    graph.add_edge("scout", "writer")
-    graph.add_edge("writer", END)
+    for iteration in range(MAX_ITERATIONS):
+        if len(state["errors"]) >= MAX_ERRORS:
+            logger.warning("run_pipeline: MAX_ERRORS reached, escalating")
+            await _module.notify_founder(state["customer_id"], "MAX_ERRORS exceeded", state["errors"])
+            break
 
-    return graph.compile()
+        decision = await _module.supervisor_node(state, iteration, previous_retry_count)
+        logger.info(
+            "run_pipeline[%d]: action=%s reason=%s",
+            iteration, decision.next_action, decision.reason,
+        )
+
+        previous_retry_count = decision.retry_count
+
+        if decision.next_action == "done":
+            break
+        if decision.next_action == "escalate":
+            await _module.notify_founder(state["customer_id"], decision.reason, state["errors"])
+            break
+
+        node_map = {
+            "scout":   _module.scout_node,
+            "write":   _module.writer_node,
+            "qualify": _module.qualifier_node,
+        }
+        node = node_map[decision.next_action]
+        state = await node(state, decision.instructions)
+
+    state["stage"] = "done"
+    return state

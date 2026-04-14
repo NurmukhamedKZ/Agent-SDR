@@ -122,3 +122,97 @@ async def test_scout_node_accepts_instructions():
     sig = inspect.signature(scout_node)
     assert "instructions" in sig.parameters
     assert sig.parameters["instructions"].default == ""
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_happy_path():
+    """run_pipeline: scout → write → done in 3 supervisor iterations."""
+    from app.graph.pipeline import run_pipeline
+
+    decisions = [
+        SupervisorDecision(next_action="scout", reason="start", instructions="find leads"),
+        SupervisorDecision(next_action="write", reason="leads found", instructions="write messages"),
+        SupervisorDecision(next_action="done", reason="complete", instructions=""),
+    ]
+    decision_iter = iter(decisions)
+
+    async def mock_supervisor(state, iteration, previous_retry_count=0):
+        return next(decision_iter)
+
+    async def mock_scout(state, instructions=""):
+        state["leads"] = [MagicMock()]
+        state["stage"] = "write"
+        return state
+
+    async def mock_writer(state, instructions=""):
+        state["messages"] = [MagicMock()]
+        state["stage"] = "done"
+        return state
+
+    async def mock_qualifier(state, instructions=""):
+        return state
+
+    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
+         patch("app.graph.pipeline.scout_node", mock_scout), \
+         patch("app.graph.pipeline.writer_node", mock_writer), \
+         patch("app.graph.pipeline.qualifier_node", mock_qualifier):
+        result = await run_pipeline("customer-001")
+
+    assert result["stage"] == "done"
+    assert len(result["leads"]) == 1
+    assert len(result["messages"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_escalates_on_max_errors():
+    """run_pipeline escalates immediately when errors >= MAX_ERRORS."""
+    from app.graph.pipeline import run_pipeline
+
+    async def mock_supervisor(state, iteration, previous_retry_count=0):
+        return SupervisorDecision(next_action="scout", reason="retry", instructions="")
+
+    async def mock_scout(state, instructions=""):
+        for i in range(5):
+            state["errors"].append(f"error {i}")
+        return state
+
+    async def mock_notify(customer_id, reason, errors):
+        mock_notify.called_with = reason
+
+    mock_notify.called_with = None
+
+    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
+         patch("app.graph.pipeline.scout_node", mock_scout), \
+         patch("app.graph.pipeline.writer_node", AsyncMock()), \
+         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
+         patch("app.graph.pipeline.notify_founder", mock_notify):
+        result = await run_pipeline("customer-001")
+
+    assert mock_notify.called_with == "MAX_ERRORS exceeded"
+    assert result["stage"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_respects_iteration_cap():
+    """run_pipeline stops after MAX_ITERATIONS even if supervisor never returns done."""
+    from app.graph.pipeline import run_pipeline, MAX_ITERATIONS
+
+    call_count = 0
+
+    async def mock_supervisor(state, iteration, previous_retry_count=0):
+        nonlocal call_count
+        call_count += 1
+        return SupervisorDecision(next_action="scout", reason="keep going", instructions="")
+
+    async def mock_scout(state, instructions=""):
+        return state
+
+    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
+         patch("app.graph.pipeline.scout_node", mock_scout), \
+         patch("app.graph.pipeline.writer_node", AsyncMock()), \
+         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
+         patch("app.graph.pipeline.notify_founder", AsyncMock()):
+        result = await run_pipeline("customer-001")
+
+    assert call_count == MAX_ITERATIONS
+    assert result["stage"] == "done"
