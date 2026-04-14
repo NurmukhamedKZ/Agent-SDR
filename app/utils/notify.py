@@ -9,12 +9,11 @@ import logging
 from aiogram import Bot
 
 from app.config import get_config
-from app.graph.pipeline import SDRState
 
 logger = logging.getLogger(__name__)
 
 
-async def notify_founder(state: SDRState, reason: str) -> None:
+async def notify_founder(customer_id: str, reason: str, errors: list[str]) -> None:
     """Send a Telegram escalation alert to the founder."""
     config = get_config()
 
@@ -22,14 +21,14 @@ async def notify_founder(state: SDRState, reason: str) -> None:
         logger.warning("notify_founder: FOUNDER_CHAT_ID or TELEGRAM_BOT_TOKEN not set, skipping")
         return
 
-    errors = state["errors"]
     errors_text = "\n".join(f"• {e[:120]}" for e in errors[:5])
     if len(errors) > 5:
         errors_text += f"\n• ... and {len(errors) - 5} more"
 
+    cid_display = f"{customer_id[:8]}..." if len(customer_id) > 8 else customer_id
     text = (
         f"⚠️ <b>Pipeline Alert</b>\n\n"
-        f"<b>Customer:</b> <code>{state['customer_id'][:8]}...</code>\n"
+        f"<b>Customer:</b> <code>{cid_display}</code>\n"
         f"<b>Reason:</b> {reason}\n\n"
         f"<b>Errors ({len(errors)}):</b>\n{errors_text or '(none)'}"
     )

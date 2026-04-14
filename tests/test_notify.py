@@ -1,25 +1,10 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.graph.pipeline import SDRState
-
-
-def _make_state(errors: list[str] | None = None) -> SDRState:
-    return {
-        "customer_id": "test-customer-123",
-        "leads": [],
-        "messages": [],
-        "responses": [],
-        "errors": errors or [],
-        "stage": "scout",
-    }
-
 
 @pytest.mark.asyncio
 async def test_notify_founder_sends_message():
     """notify_founder sends a Telegram message to FOUNDER_CHAT_ID."""
-    state = _make_state(errors=["scout_node error: FloodWaitError: 30"])
-
     mock_bot = AsyncMock()
     mock_bot.send_message = AsyncMock()
     mock_bot.session = MagicMock()
@@ -31,7 +16,11 @@ async def test_notify_founder_sends_message():
         mock_cfg.return_value.bot_token = "test-token"
 
         from app.utils.notify import notify_founder
-        await notify_founder(state, "MAX_ERRORS exceeded")
+        await notify_founder(
+            customer_id="test-customer-123",
+            reason="MAX_ERRORS exceeded",
+            errors=["scout_node error: FloodWaitError: 30"],
+        )
 
     mock_bot.send_message.assert_awaited_once()
     call_kwargs = mock_bot.send_message.call_args
@@ -43,12 +32,13 @@ async def test_notify_founder_sends_message():
 @pytest.mark.asyncio
 async def test_notify_founder_no_op_when_unconfigured():
     """notify_founder silently returns if FOUNDER_CHAT_ID is 0."""
-    state = _make_state()
+    state_errors: list[str] = []
 
-    with patch("app.utils.notify.get_config") as mock_cfg:
+    with patch("app.utils.notify.Bot") as mock_bot_cls, \
+         patch("app.utils.notify.get_config") as mock_cfg:
         mock_cfg.return_value.founder_chat_id = 0
         mock_cfg.return_value.bot_token = ""
 
         from app.utils.notify import notify_founder
-        # Should not raise
-        await notify_founder(state, "some reason")
+        await notify_founder("test-customer-123", "some reason", state_errors)
+        mock_bot_cls.assert_not_called()
