@@ -2,108 +2,118 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-ALWAYS use context7 to get the actual documentation when you write any code in LangChain/LangGraph
-
-## Project Overview
-
-AI SDR (Sales Development Representative) agent for B2B outbound in CIS markets (Kazakhstan, Russia). Finds leads via Telegram channels and 2GIS, generates personalized messages in Russian/Kazakh, and (in v2) qualifies responses. Operated via human-in-the-loop approval before sending.
-
 ## Commands
 
 ```bash
 # Install dependencies
 uv sync
 
-# Run the Telegram config bot (channel picker UI)
+# Run the Telegram bot
 uv run python -m app.bot.main
 
-# Run the pipeline (entry point TBD — app/main.py is currently empty)
-# uv run python -m app.main
-
-# Generate a Telethon StringSession (interactive, run once)
-uv run python scripts/generate_session.py
+# Run MCP servers (each in its own terminal)
+uv run python web_mcp.py      # Web search server — port 8000
+uv run python scout_mcp.py    # Telegram scout server — port 8001
 
 # Run tests
 uv run pytest tests/
 
 # Run a single test file
-uv run pytest tests/test_scout.py
+uv run pytest tests/test_scout.py -v
 
-# Run LLM evals (manually, before Week 5 and Week 7)
-uv run python evals/run_evals.py
+# Generate a Telethon StringSession (one-time interactive setup)
+uv run python scripts/generate_session.py
+```
+
+## Required Environment Variables
+
+Copy to `.env` (never commit this file):
+
+```
+TELEGRAM_API_ID=       # integer, from https://my.telegram.org/apps
+TELEGRAM_API_HASH=     # string,  from https://my.telegram.org/apps
+TELEGRAM_SESSION=      # Telethon StringSession (generated via scripts/generate_session.py)
+TELEGRAM_BOT_TOKEN=    # from @BotFather
+ANTHROPIC_API_KEY=
+OPENAI_API_KEY=
+DATABASE_URL=          # PostgreSQL DSN, e.g. postgresql://user:pass@host/db
+FOUNDER_CHAT_ID=       # Telegram user ID for escalation alerts
+TWOGIS_API_KEY=        # optional, for 2GIS search in Scout
+SEARXNG_URL=           # optional, default http://localhost:8888 for web_search tool
+WEB_MCP_URL=           # optional, default http://localhost:8000/mcp
+SCOUT_MCP_URL=         # optional, default http://localhost:8001/mcp
 ```
 
 ## Architecture
 
-### Agent Pipeline (LangGraph)
+This is an AI SDR (Sales Development Representative) system for B2B outreach in CIS markets (Kazakhstan, Russia) via Telegram.
 
-The core is a sequential LangGraph pipeline in `app/graph/pipeline.py`:
+### Pipeline (LangGraph StateGraph)
 
 ```
-scout_node → writer_node → [qualifier_node v2] → human escalation
+scout_node → writer_node → [END]
 ```
 
-`SDRState` (TypedDict with Pydantic models) flows through all nodes. All nodes **must be `async def`** — Telethon is an asyncio library and will not work in sync nodes.
+`SDRState` (TypedDict) flows through all nodes. Pydantic `BaseModel` (not `@dataclass`) is used for `Lead`, `Message`, `Response` — required for LangGraph JSON checkpointing. **All nodes must be `async def`** — Telethon is asyncio.
 
-- **Scout** (`app/agents/scout.py`): Reads public Telegram channels via Telethon + 2GIS API → produces `list[Lead]`
-- **Writer** (`app/agents/writer.py`): **Currently a stub** (sets `stage = "done"`). Full Claude Sonnet implementation planned for Week 5–6.
-- **Qualifier** (`app/agents/qualifier.py`): v2 (Week 7+), Claude Haiku classifies replies as `interested / not_interested / question`
+- **`app/graph/pipeline.py`** — defines `SDRState`, `Lead`, `Message`, `Response`, and `build_pipeline()`
+- **`app/agents/scout.py`** — LangGraph node; uses `MultiServerMCPClient` to connect to both MCP servers, runs a Claude Haiku agent with structured output (`ScoutOutput`) to find B2B leads
+- **`app/agents/writer.py`** — stub (v1); will generate personalized outreach messages via Claude Sonnet
+- **`app/agents/qualifier.py`** — planned for Week 7+; classifies replies as interested/not_interested/question
 
-### Critical Telegram Architecture Rule
+### MCP Servers
 
-**Telethon MTProto (personal account) for everything.** Bot API is NOT used anywhere. Bot API cannot read replies to messages sent from a personal account — mixing the two breaks the architecture. One `TelegramClient(StringSession(...))` per `sender_account`, created/connected/disconnected per pipeline run in a `finally` block.
+Two FastMCP servers expose tools to the Scout agent:
 
-### Telethon Session Persistence
+- **`web_mcp.py`** (port 8000) — `web_search` (via SearXNG), `web_fetch`
+- **`scout_mcp.py`** (port 8001) — `get_channels`, `get_groups`, `read_channel_posts`, `read_group_messages` (all via Telethon)
 
-StringSession is stored in PostgreSQL (not a file) — Railway restarts containers on every deploy, which would lose a file-based session. Pattern:
+### Telegram Stack
 
-```python
-session_str = await db.fetchval("SELECT session FROM accounts WHERE phone=$1", phone)
-client = TelegramClient(StringSession(session_str), api_id, api_hash)
-await client.connect()
-```
+**All Telegram interaction uses Telethon MTProto (personal account), not Bot API.** Bot API cannot read replies to messages sent from a personal account — mixing them is broken.
 
-### State Schema
+Telethon `StringSession` is stored in PostgreSQL (table `accounts`) so it survives Railway container restarts. Generate once with `scripts/generate_session.py`.
 
-Defined in `app/graph/pipeline.py`. Use **Pydantic `BaseModel`** for `Lead`, `Message`, `Response` (not `@dataclass`) — LangGraph checkpointing serializes state to JSON; `@dataclass` causes `TypeError`. `SDRState` itself is a `TypedDict`.
+Telethon client lifecycle per pipeline run: create `TelegramClient(StringSession(...))` → `connect()` → do work → `disconnect()` in `finally`. Catch `FloodWaitError`, `PhoneNumberBannedError`, `AuthKeyError` → append to `state["errors"]` + notify founder; never crash the pipeline.
 
-### Error Handling
+### Database (PostgreSQL + SQLAlchemy async)
 
-Per-lead `try/except` in every node. Errors go to `state.errors`, pipeline continues. Telethon-specific exceptions to catch: `FloodWaitError`, `PhoneNumberBannedError`, `AuthKeyError` → append to `state.errors` + send Telegram notification to founder.
+- **`app/db/models.py`** — `Customer`, `Account`, `Lead` tables
+- **`app/db/session.py`** — async engine/session factory; call `init_db(url)` then `await create_tables()` at startup
+- `DATABASE_URL` must be converted to `postgresql+asyncpg://` dialect — `session.py` handles this automatically
+
+### Aiogram Bot
+
+- **`app/bot/main.py`** — entry point; initializes DB, registers routers, starts long-polling
+- **`app/bot/handlers/`** — `common.py`, `channels.py`, `scout.py` routers
+- Bot commands: `/start`, `/channels`, `/scout`, `/status`, `/help`
 
 ### Scheduler
 
-`app/scheduler/weekly.py`: APScheduler `AsyncIOScheduler`. On startup, loads all `active=True` customers from PostgreSQL and registers weekly jobs — this is the recovery mechanism for Railway restarts (not just initial setup).
+- **`app/scheduler/weekly.py`** — APScheduler `AsyncIOScheduler`; on startup loads all `active=True` customers from DB and registers weekly pipeline jobs per customer
 
-### Telegram Config Bot (`app/bot/`)
+### Configuration
 
-Separate aiogram bot (long-polling) for operator setup — not part of the outreach pipeline. Entry: `app/bot/main.py`. Key flow:
+- **`app/config.py`** — `AppConfig` (reads env vars, raises on missing required), `CustomerConfig` (Pydantic model with `language` validator: `"ru" | "kz" | "ru+kz"`)
+- Singleton via `get_config()` — constructed once per process
 
-- `/channels` — fetches all joined channels from the Telethon personal account, displays paginated inline keyboard with ✅/⬜ toggles and search
-- Selected channels are persisted to `local/channels.json` as `{"target_channels": ["@ch1", ...]}`
-- FSM states: `ChannelPicker.browsing` / `ChannelPicker.searching` (aiogram FSM, `MemoryStorage`)
+## Error Handling Pattern
 
-Requires `TELEGRAM_BOT_TOKEN` (aiogram) + `TELEGRAM_SESSION` (Telethon, for fetching the channel list).
+All pipeline nodes follow this pattern — errors never crash the pipeline:
+```python
+try:
+    # per-lead work
+except Exception as exc:
+    state["errors"].append(f"node_name error: {type(exc).__name__}: {exc}")
+    return state  # pipeline continues
+```
 
-### Human-in-the-Loop Approval
-
-`app/approval/` handles the v1 flow: Writer outputs draft messages → human approves → `sender.py` sends via Telethon. Currently stubbed.
+DB connection failures are the exception — let them raise so Railway auto-restarts the container.
 
 ## Key Design Decisions
 
-- **LangGraph, not CrewAI** — single orchestrator choice
-- **claude-sonnet-4-6** for Writer, **claude-haiku-4-5-20251001** for Qualifier (5x cost difference)
-- **PostgreSQL** with `customer_id` isolation on every query; batch dedup: `WHERE handle = ANY($1)` (not N+1)
-- **No dashboard in v1** — CLI/console output until 3 paying customers
-- **No LinkedIn** in v1 — Scout uses only Telegram channels + 2GIS
-- **WhatsApp** deferred to Week 9+ (2–4 week verification process)
-
-## Deployment
-
-Railway (auto-deploy from `main` branch). CI gate: `.github/workflows/ci.yml` runs `pytest tests/` on every push — Railway only deploys if CI passes.
-
-## Eval Thresholds
-
-- `evals/writer_ru_20.json`: 17/20 messages must contain all expected elements
-- `evals/writer_kz_20.json`: 15/20 (Kazakh is weaker in Claude — verify before Week 5)
-- `evals/qualifier_intents_30.json`: 27/30 (90%+ accuracy — fix prompts before Week 7 if below)
+- **LangGraph** (not CrewAI) for orchestration
+- **claude-haiku-4-5-20251001** for Scout/Qualifier (5x cheaper), **claude-sonnet-4-6** for Writer
+- Dedup leads with a single batch query `WHERE handle = ANY($1)` — not N+1 queries
+- `CUSTOMER_ICP_DESCRIPTION` env var drives Scout's search prompt (single-tenant v1 fallback)
+- Deploy target: Railway (auto-deploy from GitHub `main`)

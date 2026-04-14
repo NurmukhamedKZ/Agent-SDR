@@ -16,7 +16,7 @@ run_pipeline(customer_id)
   ├── initialize SDRState
   │
   └── loop (max 10 iterations):
-        supervisor_node(state, iteration)   ← Claude Haiku, returns SupervisorDecision
+        supervisor_node(state, iteration)   ← gpt-5.4-nano, returns SupervisorDecision
           │
           ├── next_action = "scout"    → scout_node(state, instructions)
           ├── next_action = "write"    → writer_node(state, instructions)
@@ -52,12 +52,12 @@ The supervisor receives a compact snapshot of `SDRState` as context:
 
 ## 3. Supervisor Node
 
-A single Claude Haiku (`claude-haiku-4-5-20251001`) call per iteration — not an agent loop, just one inference:
+A single `gpt-5.4-nano` call per iteration — not an agent loop, just one inference:
 
 ```python
 async def supervisor_node(state: SDRState, iteration: int) -> SupervisorDecision:
     # Build compact snapshot
-    # Single Haiku call with structured output (SupervisorDecision)
+    # Single gpt-5.4-nano call with structured output (SupervisorDecision)
     # Returns decision — no tool loop
 ```
 
@@ -66,9 +66,9 @@ async def supervisor_node(state: SDRState, iteration: int) -> SupervisorDecision
 - Leads found → go to write
 - Messages written → go to qualify (once qualifier is implemented)
 - 3+ critical errors → escalate
-- `iteration >= 10` → executor forces `done` regardless of Haiku's output
+- `iteration >= 10` → executor forces `done` regardless of model output
 
-Uses the Anthropic SDK directly with structured output (`.with_structured_output` via `langchain-anthropic`).
+Uses `ChatOpenAI(model="gpt-5.4-nano")` with `.with_structured_output(SupervisorDecision)` via `langchain-openai` — same client already used in `scout.py`.
 
 ---
 
