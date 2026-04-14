@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 
 class SupervisorDecision(BaseModel):
+    """Supervisor's routing decision returned after each pipeline iteration."""
+
     next_action: Literal["scout", "write", "qualify", "escalate", "done"]
     reason: str          # logged every iteration for auditability
     instructions: str    # injected into the chosen node's user prompt
