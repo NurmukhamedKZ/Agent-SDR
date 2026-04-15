@@ -1,44 +1,22 @@
-import json
 import pytest
-from pydantic import ValidationError
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.agents.supervisor import SupervisorDecision
+from langchain_core.messages import AIMessage
 
 
-def test_supervisor_decision_valid():
-    d = SupervisorDecision(
-        next_action="scout",
-        reason="No leads found yet",
-        instructions="Focus on SaaS companies in Almaty",
-        retry_count=0,
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _ai_with_tool(name: str, args: dict, call_id: str = "call_1") -> AIMessage:
+    """AIMessage that triggers a single tool call."""
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": name, "args": args, "id": call_id, "type": "tool_call"}],
     )
-    assert d.next_action == "scout"
-    assert d.retry_count == 0
 
 
-def test_supervisor_decision_defaults():
-    d = SupervisorDecision(
-        next_action="done",
-        reason="Pipeline complete",
-        instructions="",
-    )
-    assert d.retry_count == 0
-
-
-def test_supervisor_decision_invalid_action():
-    with pytest.raises(ValidationError):
-        SupervisorDecision(
-            next_action="invalid_action",
-            reason="test",
-            instructions="",
-        )
-
-
-def test_supervisor_decision_all_actions():
-    for action in ("scout", "write", "qualify", "escalate", "done"):
-        d = SupervisorDecision(next_action=action, reason="r", instructions="i")
-        assert d.next_action == action
+def _ai_done(text: str = "Pipeline complete") -> AIMessage:
+    """AIMessage with no tool calls — signals the supervisor to stop."""
+    return AIMessage(content=text, tool_calls=[])
 
 
 def _make_state(
@@ -58,87 +36,21 @@ def _make_state(
     }
 
 
-@pytest.mark.asyncio
-async def test_supervisor_node_returns_decision():
-    """supervisor_node calls the LLM and returns a SupervisorDecision."""
-    state = _make_state()
-    expected = SupervisorDecision(
-        next_action="scout",
-        reason="No leads yet",
-        instructions="Search SaaS companies",
-    )
+def _make_mock_llm(*responses: AIMessage) -> MagicMock:
+    """Return a mock LLM that yields responses in order."""
+    it = iter(responses)
+    mock = MagicMock()
+    mock.ainvoke = AsyncMock(side_effect=lambda msgs: next(it))
+    return mock
 
-    mock_model = MagicMock()
-    mock_model.ainvoke = AsyncMock(return_value=expected)
 
-    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
-         patch("app.agents.supervisor.get_config") as mock_cfg:
-        mock_cfg.return_value.openai_api_key = "test-key"
-        MockChat.return_value.with_structured_output.return_value = mock_model
-
-        from app.agents.supervisor import supervisor_node
-        decision = await supervisor_node(state, iteration=0, previous_retry_count=0)
-
-    assert decision.next_action == "scout"
-    assert decision.reason == "No leads yet"
-
+# ── run_sdr_pipeline tests ────────────────────────────────────────────────────
+# The tools inside run_sdr_pipeline use lazy imports from app.agents.scout/writer/notify.
+# Patch those source-module attributes so the lazy imports pick up the mocks.
 
 @pytest.mark.asyncio
-async def test_supervisor_node_passes_snapshot_to_llm():
-    """supervisor_node includes leads_count and errors in the LLM prompt."""
-    state = _make_state(leads=3, errors=["some error"])
-    expected = SupervisorDecision(next_action="write", reason="leads found", instructions="")
-
-    captured_messages = []
-
-    async def capture(msgs):
-        captured_messages.extend(msgs)
-        return expected
-
-    mock_model = MagicMock()
-    mock_model.ainvoke = capture
-
-    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
-         patch("app.agents.supervisor.get_config") as mock_cfg:
-        mock_cfg.return_value.openai_api_key = "test-key"
-        MockChat.return_value.with_structured_output.return_value = mock_model
-
-        from app.agents.supervisor import supervisor_node
-        await supervisor_node(state, iteration=1)
-
-    human_content = captured_messages[-1].content
-    snapshot = json.loads(human_content)
-    assert snapshot["leads_count"] == 3
-    assert snapshot["iteration"] == 1
-    assert snapshot["previous_retry_count"] == 0
-    assert "some error" in snapshot["errors"]
-
-
-@pytest.mark.asyncio
-async def test_scout_node_accepts_instructions():
-    """scout_node accepts an instructions parameter without breaking."""
-    from app.agents.scout import scout_node
-    import inspect
-    sig = inspect.signature(scout_node)
-    assert "instructions" in sig.parameters
-    assert sig.parameters["instructions"].default == ""
-
-
-@pytest.mark.asyncio
-async def test_run_pipeline_happy_path():
-    """run_pipeline: scout → write → done in 3 supervisor iterations."""
-    from app.graph.pipeline import run_pipeline
-
-    decisions = [
-        SupervisorDecision(next_action="scout", reason="start", instructions="find leads"),
-        SupervisorDecision(next_action="write", reason="leads found", instructions="write messages"),
-        SupervisorDecision(next_action="done", reason="complete", instructions=""),
-    ]
-    decision_iter = iter(decisions)
-
-    async def mock_supervisor(state, iteration, previous_retry_count=0):
-        return next(decision_iter)
-
+async def test_run_sdr_pipeline_happy_path():
+    """Supervisor calls scout → writer → done; state has leads and messages."""
     async def mock_scout(state, instructions=""):
         state["leads"] = [MagicMock()]
         state["stage"] = "write"
@@ -149,14 +61,22 @@ async def test_run_pipeline_happy_path():
         state["stage"] = "done"
         return state
 
-    async def mock_qualifier(state, instructions=""):
-        return state
+    mock_llm = _make_mock_llm(
+        _ai_with_tool("run_scout", {"instructions": "find leads"}, "c1"),
+        _ai_with_tool("run_writer", {"instructions": "write messages"}, "c2"),
+        _ai_done(),
+    )
 
-    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
-         patch("app.graph.pipeline.scout_node", mock_scout), \
-         patch("app.graph.pipeline.writer_node", mock_writer), \
-         patch("app.graph.pipeline.qualifier_node", mock_qualifier):
-        result = await run_pipeline("customer-001")
+    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
+         patch("app.agents.supervisor.get_config") as mock_cfg, \
+         patch("app.agents.scout.scout_node", mock_scout), \
+         patch("app.agents.writer.writer_node", mock_writer), \
+         patch("app.utils.notify.notify_founder", AsyncMock()):
+        mock_cfg.return_value.openai_api_key = "test-key"
+        MockChat.return_value.bind_tools.return_value = mock_llm
+
+        from app.agents.supervisor import run_sdr_pipeline
+        result = await run_sdr_pipeline("customer-001")
 
     assert result["stage"] == "done"
     assert len(result["leads"]) == 1
@@ -164,144 +84,128 @@ async def test_run_pipeline_happy_path():
 
 
 @pytest.mark.asyncio
-async def test_run_pipeline_escalates_on_max_errors():
-    """run_pipeline escalates immediately when errors >= MAX_ERRORS."""
-    from app.graph.pipeline import run_pipeline
+async def test_run_sdr_pipeline_stops_when_no_tool_calls():
+    """Supervisor stops immediately when LLM returns no tool calls."""
+    mock_llm = _make_mock_llm(_ai_done("nothing to do"))
 
-    async def mock_supervisor(state, iteration, previous_retry_count=0):
-        return SupervisorDecision(next_action="scout", reason="retry", instructions="")
+    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
+         patch("app.agents.supervisor.get_config") as mock_cfg, \
+         patch("app.utils.notify.notify_founder", AsyncMock()):
+        mock_cfg.return_value.openai_api_key = "test-key"
+        MockChat.return_value.bind_tools.return_value = mock_llm
+
+        from app.agents.supervisor import run_sdr_pipeline
+        result = await run_sdr_pipeline("customer-001")
+
+    assert result["stage"] == "done"
+    assert mock_llm.ainvoke.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_sdr_pipeline_escalates_on_max_errors():
+    """Supervisor escalates and stops when errors >= MAX_ERRORS."""
+    mock_notify = AsyncMock()
 
     async def mock_scout(state, instructions=""):
-        for i in range(5):
-            state["errors"].append(f"error {i}")
+        state["errors"].extend(f"error {i}" for i in range(5))
         return state
 
-    async def mock_notify(customer_id, reason, errors):
-        mock_notify.called_with = reason
+    mock_llm = _make_mock_llm(
+        _ai_with_tool("run_scout", {"instructions": "find leads"}, "c1"),
+        _ai_done(),
+    )
 
-    mock_notify.called_with = None
+    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
+         patch("app.agents.supervisor.get_config") as mock_cfg, \
+         patch("app.agents.scout.scout_node", mock_scout), \
+         patch("app.utils.notify.notify_founder", mock_notify):
+        mock_cfg.return_value.openai_api_key = "test-key"
+        MockChat.return_value.bind_tools.return_value = mock_llm
 
-    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
-         patch("app.graph.pipeline.scout_node", mock_scout), \
-         patch("app.graph.pipeline.writer_node", AsyncMock()), \
-         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
-         patch("app.graph.pipeline.notify_founder", mock_notify):
-        result = await run_pipeline("customer-001")
+        from app.agents.supervisor import run_sdr_pipeline
+        result = await run_sdr_pipeline("customer-001")
 
-    assert mock_notify.called_with == "MAX_ERRORS exceeded"
+    mock_notify.assert_called_once()
+    assert "MAX_ERRORS" in mock_notify.call_args[0][1]
     assert result["stage"] == "done"
 
 
 @pytest.mark.asyncio
-async def test_run_pipeline_respects_iteration_cap():
-    """run_pipeline stops after MAX_ITERATIONS even if supervisor never returns done."""
-    from app.graph.pipeline import run_pipeline, MAX_ITERATIONS
+async def test_run_sdr_pipeline_llm_failure_notifies_founder():
+    """LLM exception triggers founder notification and stops the pipeline."""
+    mock_notify = AsyncMock()
 
-    call_count = 0
+    mock_llm = MagicMock()
+    mock_llm.ainvoke = AsyncMock(side_effect=RuntimeError("LLM unavailable"))
 
-    async def mock_supervisor(state, iteration, previous_retry_count=0):
-        nonlocal call_count
-        call_count += 1
-        return SupervisorDecision(next_action="scout", reason="keep going", instructions="")
+    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
+         patch("app.agents.supervisor.get_config") as mock_cfg, \
+         patch("app.utils.notify.notify_founder", mock_notify):
+        mock_cfg.return_value.openai_api_key = "test-key"
+        MockChat.return_value.bind_tools.return_value = mock_llm
 
-    async def mock_scout(state, instructions=""):
-        return state
+        from app.agents.supervisor import run_sdr_pipeline
+        result = await run_sdr_pipeline("customer-001")
 
-    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
-         patch("app.graph.pipeline.scout_node", mock_scout), \
-         patch("app.graph.pipeline.writer_node", AsyncMock()), \
-         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
-         patch("app.graph.pipeline.notify_founder", AsyncMock()):
-        result = await run_pipeline("customer-001")
-
-    assert call_count == MAX_ITERATIONS
+    mock_notify.assert_called_once()
+    assert "Supervisor LLM failure" in mock_notify.call_args[0][1]
     assert result["stage"] == "done"
 
 
 @pytest.mark.asyncio
-async def test_run_pipeline_supervisor_escalate():
-    """run_pipeline calls notify_founder when supervisor returns escalate."""
-    from app.graph.pipeline import run_pipeline
+async def test_run_sdr_pipeline_iteration_cap_notifies_founder():
+    """Pipeline notifies founder when MAX_ITERATIONS exhausted."""
+    from app.graph.pipeline import MAX_ITERATIONS
 
-    async def mock_supervisor(state, iteration, previous_retry_count=0):
-        return SupervisorDecision(
-            next_action="escalate",
-            reason="AuthKeyError detected",
-            instructions="",
-        )
-
-    async def mock_notify(customer_id, reason, errors):
-        mock_notify.reason = reason
-
-    mock_notify.reason = None
-
-    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
-         patch("app.graph.pipeline.scout_node", AsyncMock()), \
-         patch("app.graph.pipeline.writer_node", AsyncMock()), \
-         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
-         patch("app.graph.pipeline.notify_founder", mock_notify):
-        result = await run_pipeline("customer-001")
-
-    assert mock_notify.reason == "AuthKeyError detected"
-    assert result["stage"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_run_pipeline_iteration_cap_notifies_founder():
-    """run_pipeline calls notify_founder when MAX_ITERATIONS exhausted."""
-    from app.graph.pipeline import run_pipeline
-
-    async def mock_supervisor(state, iteration, previous_retry_count=0):
-        return SupervisorDecision(next_action="scout", reason="keep going", instructions="")
+    mock_notify = AsyncMock()
 
     async def mock_scout(state, instructions=""):
         return state
 
-    async def mock_notify(customer_id, reason, errors):
-        mock_notify.calls.append(reason)
+    # LLM always requests run_scout — never stops on its own
+    mock_llm = MagicMock()
+    mock_llm.ainvoke = AsyncMock(
+        return_value=_ai_with_tool("run_scout", {"instructions": "keep trying"}, "c1")
+    )
 
-    mock_notify.calls = []
+    with patch("app.agents.supervisor.ChatOpenAI") as MockChat, \
+         patch("app.agents.supervisor.get_config") as mock_cfg, \
+         patch("app.agents.scout.scout_node", mock_scout), \
+         patch("app.utils.notify.notify_founder", mock_notify):
+        mock_cfg.return_value.openai_api_key = "test-key"
+        MockChat.return_value.bind_tools.return_value = mock_llm
 
-    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
-         patch("app.graph.pipeline.scout_node", mock_scout), \
-         patch("app.graph.pipeline.writer_node", AsyncMock()), \
-         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
-         patch("app.graph.pipeline.notify_founder", mock_notify):
-        result = await run_pipeline("customer-001")
+        from app.agents.supervisor import run_sdr_pipeline
+        result = await run_sdr_pipeline("customer-001")
 
-    assert len(mock_notify.calls) == 1
-    assert "MAX_ITERATIONS" in mock_notify.calls[0] or "iterations" in mock_notify.calls[0].lower()
+    mock_notify.assert_called_once()
+    reason = mock_notify.call_args[0][1]
+    assert str(MAX_ITERATIONS) in reason or "iterations" in reason.lower()
     assert result["stage"] == "done"
 
 
+# ── run_pipeline thin-wrapper test ────────────────────────────────────────────
+
 @pytest.mark.asyncio
-async def test_run_pipeline_propagates_retry_count():
-    """run_pipeline passes previous decision's retry_count to next supervisor call."""
+async def test_run_pipeline_delegates_to_supervisor():
+    """run_pipeline is a thin wrapper — it calls run_sdr_pipeline and returns its result."""
     from app.graph.pipeline import run_pipeline
 
-    received_retry_counts = []
+    expected_state = _make_state(leads=2, messages=2, stage="done")
 
-    decisions = [
-        SupervisorDecision(next_action="scout", reason="try 1", instructions="", retry_count=1),
-        SupervisorDecision(next_action="done", reason="done", instructions=""),
-    ]
-    decision_iter = iter(decisions)
+    with patch("app.agents.supervisor.run_sdr_pipeline", AsyncMock(return_value=expected_state)):
+        result = await run_pipeline("customer-001")
 
-    async def mock_supervisor(state, iteration, previous_retry_count=0):
-        received_retry_counts.append(previous_retry_count)
-        return next(decision_iter)
+    assert result is expected_state
 
-    async def mock_scout(state, instructions=""):
-        return state
 
-    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
-         patch("app.graph.pipeline.scout_node", mock_scout), \
-         patch("app.graph.pipeline.writer_node", AsyncMock()), \
-         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
-         patch("app.graph.pipeline.notify_founder", AsyncMock()):
-        await run_pipeline("customer-001")
+# ── scout_node signature test (unchanged) ─────────────────────────────────────
 
-    # First call: previous_retry_count=0 (initial)
-    assert received_retry_counts[0] == 0
-    # Second call: previous_retry_count=1 (from first decision's retry_count)
-    assert received_retry_counts[1] == 1
+@pytest.mark.asyncio
+async def test_scout_node_accepts_instructions():
+    """scout_node accepts an instructions parameter without breaking."""
+    from app.agents.scout import scout_node
+    import inspect
+    sig = inspect.signature(scout_node)
+    assert "instructions" in sig.parameters
+    assert sig.parameters["instructions"].default == ""

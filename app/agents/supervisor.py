@@ -1,103 +1,177 @@
 """
-Supervisor Agent — LLM-backed orchestrator that owns the SDR pipeline execution loop.
+Supervisor Agent — tool-calling orchestrator that owns the full SDR pipeline loop.
 
-Uses gpt-5.4-nano with structured output to decide the next action each iteration.
-Not an agent loop — one inference call per iteration.
+Uses gpt-5.4-nano with two @tool-decorated subagents (scout, writer).
+The supervisor LLM decides which tool to call each iteration based on current state
+returned by the previous tool call. No external loop driver needed — the agent
+runs until it stops emitting tool calls or MAX_ITERATIONS is reached.
 """
 import json
 import logging
-from typing import Literal
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel
 
 from app.config import get_config
-from app.graph.pipeline import SDRState
+from app.graph.pipeline import MAX_ERRORS, MAX_ITERATIONS, SDRState
 
 logger = logging.getLogger(__name__)
 
 
-class SupervisorDecision(BaseModel):
-    """Supervisor's routing decision returned after each pipeline iteration."""
-
-    next_action: Literal["scout", "write", "qualify", "escalate", "done"]
-    reason: str          # logged every iteration for auditability
-    instructions: str    # injected into the chosen node's user prompt
-    retry_count: int = 0 # supervisor self-tracks retries across iterations
-
-
 SUPERVISOR_SYSTEM_PROMPT = """You are the orchestrator of an AI SDR (Sales Development Representative) pipeline.
 
-Your job: read the current pipeline state and decide the single next action.
+You control two tools that form the pipeline chain:
+- run_scout(instructions): Discovers B2B leads via Telegram channels and web search
+- run_writer(instructions): Writes and sends personalized outreach messages to all discovered leads
 
-## Decision Rules
+## Pipeline Chain
 
-**scout:**
-- leads_count == 0 AND iteration < 2 → retry scout (set retry_count = iteration + 1)
-- leads_count == 0 AND iteration >= 2 → escalate
+Execute in order based on state returned by each tool:
 
-**write:**
-- leads_count > 0 AND messages_count == 0 → go to write
+**Step 1 — Scout:**
+- If leads_found == 0: call run_scout() with targeted search instructions
+- If leads_found == 0 after 2 attempts: stop — no leads found, manual intervention needed
+- If leads_found > 0: proceed to Step 2
 
-**qualify:**
-- messages_count > 0 AND responses_count == 0 → go to qualify
+**Step 2 — Write:**
+- If leads exist but messages_sent == 0: call run_writer() with messaging instructions
+- If messages_sent > 0: pipeline complete — stop
 
-**done:**
-- responses_count > 0 → done
-- messages_count > 0 AND qualify is not yet implemented → done
-- stage == "done" → done
-
-**escalate immediately if:**
-- Any error contains "PhoneNumberBannedError" or "AuthKeyError"
-- len(errors) >= 3
+**Stop immediately if:**
+- errors list contains "PhoneNumberBannedError" or "AuthKeyError"
+- errors list has 3 or more entries — escalation needed
 
 ## Instructions Field
-Always provide specific, actionable instructions for the next agent.
+Always pass specific, actionable instructions tailored to the current context.
+
 Examples:
-- scout: "Focus on IT companies with 10-50 employees in Almaty, broaden search to include consulting firms"
-- write: "Use informal tone, reference the company's recent Telegram activity"
-- qualify: "Mark as interested if they ask about pricing or request a demo"
-- escalate: "Telegram account may be banned, manual intervention required"
-"""
+- run_scout: "Focus on IT companies with 10-50 employees in Almaty, broaden to consulting firms if initial results are sparse"
+- run_writer: "Use informal tone, keep opening under 2 sentences, reference company's Telegram activity if available"
+
+## Stopping
+When the pipeline is complete or on unrecoverable error, stop calling tools.
+Your final response should briefly state the outcome (e.g. "3 leads found and messaged successfully" or "Escalation needed: account banned")."""
 
 
-async def supervisor_node(state: SDRState, iteration: int, previous_retry_count: int = 0) -> SupervisorDecision:
+async def run_sdr_pipeline(customer_id: str) -> SDRState:
     """
-    Single LLM call that reads SDRState and returns the next pipeline action.
-    Not an agent loop — one inference per iteration.
+    Full agentic SDR pipeline. The supervisor owns the loop.
 
-    Exceptions propagate to the caller (run_pipeline executor). Unlike regular
-    pipeline nodes, the supervisor does not catch its own errors — an LLM failure
-    here is a critical fault that should crash the iteration and be handled by
-    the executor.
+    Calls scout then writer via tool-calling LLM (gpt-5.4-nano) until done or
+    error threshold reached. Tool closures capture `state` by reference so
+    mutations from scout_node/writer_node are reflected across iterations.
+
+    Exceptions from the LLM propagate as critical faults and trigger founder notification.
     """
     config = get_config()
 
-    snapshot = {
-        "iteration": iteration,
-        "previous_retry_count": previous_retry_count,
-        "stage": state["stage"],
-        "leads_count": len(state["leads"]),
-        "messages_count": len(state["messages"]),
-        "responses_count": len(state["responses"]),
-        "errors": state["errors"],
+    state: SDRState = {
+        "customer_id": customer_id,
+        "leads": [],
+        "messages": [],
+        "responses": [],
+        "errors": [],
+        "stage": "scout",
     }
 
-    model = ChatOpenAI(
+    # Lazy imports to break circular dependency:
+    # scout/writer import SDRState from pipeline, pipeline calls this module.
+    from app.agents.scout import scout_node
+    from app.agents.writer import writer_node
+    from app.utils.notify import notify_founder
+
+    @tool
+    async def run_scout(instructions: str) -> str:
+        """Find B2B leads via Telegram channels and web search."""
+        nonlocal state
+        logger.info("supervisor: → scout_node  instructions=%s", instructions[:80])
+        state = await scout_node(state, instructions)
+        return json.dumps(
+            {"leads_found": len(state["leads"]), "errors": state["errors"]},
+            ensure_ascii=False,
+        )
+
+    @tool
+    async def run_writer(instructions: str) -> str:
+        """Write and send personalized outreach messages to all discovered leads."""
+        nonlocal state
+        logger.info("supervisor: → writer_node  instructions=%s", instructions[:80])
+        state = await writer_node(state, instructions)
+        return json.dumps(
+            {"messages_sent": len(state["messages"]), "errors": state["errors"]},
+            ensure_ascii=False,
+        )
+
+    tools = [run_scout, run_writer]
+    tools_map = {t.name: t for t in tools}
+
+    llm = ChatOpenAI(
         model="gpt-5.4-nano",
         api_key=config.openai_api_key,
-    ).with_structured_output(SupervisorDecision)
+    ).bind_tools(tools)
+
+    initial_snapshot = json.dumps(
+        {
+            "customer_id": customer_id,
+            "leads_count": 0,
+            "messages_count": 0,
+            "responses_count": 0,
+            "errors": [],
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
     messages = [
         SystemMessage(content=SUPERVISOR_SYSTEM_PROMPT),
-        HumanMessage(content=json.dumps(snapshot, ensure_ascii=False, indent=2)),
+        HumanMessage(content=initial_snapshot),
     ]
 
-    decision: SupervisorDecision = await model.ainvoke(messages)
+    completed_normally = False
 
-    logger.info(
-        "supervisor[iter=%d]: action=%s retry=%d reason=%s",
-        iteration, decision.next_action, decision.retry_count, decision.reason,
-    )
-    return decision
+    for iteration in range(MAX_ITERATIONS):
+        if len(state["errors"]) >= MAX_ERRORS:
+            reason = "MAX_ERRORS exceeded"
+            logger.warning("supervisor[iter=%d]: %s", iteration, reason)
+            await notify_founder(customer_id, reason, state["errors"])
+            completed_normally = True
+            break
+
+        try:
+            response = await llm.ainvoke(messages)
+        except Exception as exc:
+            reason = f"Supervisor LLM failure: {type(exc).__name__}: {exc}"
+            logger.error("supervisor[iter=%d]: %s", iteration, reason)
+            state["errors"].append(reason)
+            await notify_founder(customer_id, reason, state["errors"])
+            completed_normally = True
+            break
+
+        messages.append(response)
+
+        if not response.tool_calls:
+            logger.info("supervisor[iter=%d]: no tool calls — pipeline complete", iteration)
+            completed_normally = True
+            break
+
+        for tool_call in response.tool_calls:
+            tool_name = tool_call["name"]
+            logger.info("supervisor[iter=%d]: tool_call=%s", iteration, tool_name)
+
+            tool_fn = tools_map.get(tool_name)
+            if tool_fn is None:
+                result = json.dumps({"error": f"Unknown tool: {tool_name}"})
+                logger.error("supervisor[iter=%d]: unknown tool %r", iteration, tool_name)
+            else:
+                result = await tool_fn.ainvoke(tool_call["args"])
+
+            messages.append(ToolMessage(content=result, tool_call_id=tool_call["id"]))
+
+    if not completed_normally:
+        reason = f"Pipeline did not complete after {MAX_ITERATIONS} iterations"
+        logger.warning("supervisor: %s", reason)
+        await notify_founder(customer_id, reason, state["errors"])
+
+    state["stage"] = "done"
+    return state
