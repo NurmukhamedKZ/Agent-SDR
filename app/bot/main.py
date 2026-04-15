@@ -20,7 +20,7 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand
 
-from app.bot.handlers import channels, common, scout
+from app.bot.handlers import channels, common, run, scout
 from app.config import get_config
 from app.db.session import create_tables, init_db
 
@@ -54,6 +54,7 @@ async def main() -> None:
     dp.include_router(common.router)
     dp.include_router(channels.router)
     dp.include_router(scout.router)
+    dp.include_router(run.router)   # catch-all: any plain text triggers verbose pipeline
 
     await _setup_commands(bot)
     logger.info("Starting SDR bot (long-polling)...")

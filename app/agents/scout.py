@@ -122,12 +122,15 @@ async def scout_node(state: SDRState, instructions: str = "") -> SDRState:
         agent = create_agent(
             model=model,
             tools=tools,
-            prompt=SYSTEM_PROMPT,
+            system_prompt=SYSTEM_PROMPT,
             response_format=ToolStrategy(ScoutOutput),
             checkpointer=InMemorySaver(),
         )
 
-        agent_config = {"configurable": {"thread_id": state["customer_id"]}}
+        agent_config = {
+            "configurable": {"thread_id": state["customer_id"]},
+            "recursion_limit": 100,
+        }
 
         result = await agent.ainvoke(
             {"messages": [HumanMessage(user_prompt)]},
