@@ -16,7 +16,7 @@ import os
 
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
-from langchain.messages import HumanMessage
+from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import InMemorySaver
@@ -58,16 +58,40 @@ class ScoutOutput(BaseModel):
 # ── System prompt ──────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """Ты — AI-скаут для B2B продаж на рынках СНГ (Казахстан, Россия).
 
-Твоя задача — находить потенциальных B2B-клиентов (лидов) в Telegram-каналах, группах и в интернете.
+Твоя задача — находить потенциальных B2B-клиентов (лидов) из любых доступных источников: интернет, Telegram, бизнес-каталоги, отраслевые ресурсы.
 
-## Процесс поиска лидов
+## Процесс поиска лидов (цепочка шагов)
 
-1. Сначала вызови get_channels и get_groups, чтобы получить список доступных каналов и групп.
-2. Выбери наиболее релевантные для запроса пользователя.
-3. Для каналов используй read_channel_posts, для групп — read_group_messages.
-4. Проанализируй сообщения и извлеки лидов.
-5. **Если в Telegram найдено недостаточно лидов (меньше запрошенного количества или тема не представлена) — обязательно используй web_search для поиска в интернете.** Составляй точные поисковые запросы на русском или казахском языке. При необходимости используй web_fetch для получения контактов с найденных сайтов.
-6. Комбинируй результаты из Telegram и интернета в единый список лидов.
+Работай последовательно — каждый шаг строится на результатах предыдущего.
+
+### Шаг 1 — Планирование запросов
+Проанализируй описание целевой аудитории и составь список конкретных поисковых запросов:
+- На русском и казахском языке
+- По разным углам: тип компании, ниша, география, боль/задача, отрасль
+- Минимум 3–5 уникальных запроса для охвата разных сегментов
+
+### Шаг 2 — Широкий поиск (веб — главный источник)
+Используй web_search для каждого запроса из шага 1:
+- Ищи в бизнес-каталогах (2GIS, Яндекс Карты, Kaspi Business, ТПП РК, Atameken)
+- Ищи на отраслевых площадках, форумах, маркетплейсах, сайтах ассоциаций
+- Ищи в новостях и СМИ: кто анонсировал продукты, получил инвестиции, расширяется
+- Используй web_fetch для извлечения контактов с перспективных сайтов
+
+### Шаг 3 — Поиск в Telegram (дополнительный источник)
+Если Telegram-инструменты доступны — используй их как дополнение к вебу:
+- Вызови get_channels и get_groups, выбери релевантные
+- Используй read_channel_posts / read_group_messages для извлечения упоминаний компаний
+- Telegram ценен для ниш, где компании активны в сообществах (IT, стартапы, агентства)
+
+### Шаг 4 — Проверка и обогащение
+Для перспективных лидов без контактов:
+- Используй web_fetch на их сайт, чтобы найти email, телефон, Telegram
+- Убедись, что компания реально предоставляет услуги (не пустая страница)
+
+### Шаг 5 — Сборка результатов
+- Объедини лидов из всех источников в один список
+- Убери дубликаты (одна компания из нескольких источников = один лид)
+- Для каждого лида убедись, что есть: название, контакт, краткое описание, источник
 
 ## Критерии лида
 
@@ -76,8 +100,47 @@ SYSTEM_PROMPT = """Ты — AI-скаут для B2B продаж на рынк�
 - Соответствуют теме запроса пользователя
 - Имеют контактные данные (Telegram, сайт, телефон, email)
 
-Игнорируй: новостные репосты, вакансии для физлиц, личные посты без упоминания организации, спам.
+Игнорируй: новостные репосты, вакансии для физлиц, личные посты без упоминания организации, спам, компании без каких-либо контактов.
 """
+
+# ── Agent factory ─────────────────────────────────────────────────────────────
+
+async def build_scout_agent(config, *, thread_id: str):
+    """
+    Create and return the Scout LLM agent with all MCP tools loaded.
+
+    Callers control invocation style:
+      - ainvoke()        for a single blocking call (scout_node)
+      - astream_events() for live event streaming (verbose bot handler)
+    """
+    mcp_client = MultiServerMCPClient(
+        {
+            "web":   {"url": WEB_MCP_URL,   "transport": "streamable_http"},
+            "scout": {"url": SCOUT_MCP_URL, "transport": "streamable_http"},
+        }
+    )
+    tools = await mcp_client.get_tools()
+
+    model = ChatOpenAI(
+        model="gpt-5.4-nano",
+        api_key=config.openai_api_key,
+    )
+
+    agent = create_agent(
+        model=model,
+        tools=tools,
+        system_prompt=SYSTEM_PROMPT,
+        response_format=ToolStrategy(ScoutOutput),
+        checkpointer=InMemorySaver(),
+    )
+
+    agent_config = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": 100,
+    }
+
+    return agent, tools, agent_config
+
 
 # ── LangGraph node ─────────────────────────────────────────────────────────────
 
@@ -95,45 +158,15 @@ async def scout_node(state: SDRState, instructions: str = "") -> SDRState:
         "SaaS и IT компании в Алматы и Астане, 10-50 сотрудников, B2B",
     )
     extra = f"\nДополнительные инструкции от супервизора: {instructions}" if instructions else ""
-    user_prompt = (
-        f"Найди 10 B2B лидов по следующему описанию целевой аудитории: {icp_description}{extra}"
-    )
+    user_prompt = f"Найди 10 B2B лидов по следующему описанию целевой аудитории: {icp_description}{extra}"
 
     try:
-        mcp_client = MultiServerMCPClient(
-            {
-                "web": {
-                    "url": WEB_MCP_URL,
-                    "transport": "streamable_http",
-                },
-                "scout": {
-                    "url": SCOUT_MCP_URL,
-                    "transport": "streamable_http",
-                },
-            }
+        agent, _tools, agent_config = await build_scout_agent(
+            config, thread_id=state["customer_id"]
         )
-        tools = await mcp_client.get_tools()
-
-        model = ChatOpenAI(
-            model="gpt-5.4-nano",
-            api_key=config.openai_api_key,
-        )
-
-        agent = create_agent(
-            model=model,
-            tools=tools,
-            system_prompt=SYSTEM_PROMPT,
-            response_format=ToolStrategy(ScoutOutput),
-            checkpointer=InMemorySaver(),
-        )
-
-        agent_config = {
-            "configurable": {"thread_id": state["customer_id"]},
-            "recursion_limit": 100,
-        }
 
         result = await agent.ainvoke(
-            {"messages": [HumanMessage(user_prompt)]},
+            {"messages": [HumanMessage(content=user_prompt)]},
             config=agent_config,
         )
 

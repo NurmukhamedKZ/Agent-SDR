@@ -185,63 +185,33 @@ async def _run_scout_verbose(
     Re-implements scout_node with astream_events so every tool call and
     tool result is reported back to the Telegram chat in real time.
     """
-    from app.agents.scout import (
-        SCOUT_MCP_URL,
-        SYSTEM_PROMPT,
-        ScoutOutput,
-        WEB_MCP_URL,
-    )
-    from langchain_mcp_adapters.client import MultiServerMCPClient
-    from langchain_openai import ChatOpenAI
-    from langchain.agents import create_agent
-    from langchain.agents.structured_output import ToolStrategy
-    from langgraph.checkpoint.memory import InMemorySaver
+    from app.agents.scout import ScoutOutput, build_scout_agent
 
-    icp_description = os.environ.get(
-        "CUSTOMER_ICP_DESCRIPTION",
-        "SaaS и IT компании в Алматы и Астане, 10-50 сотрудников, B2B",
-    )
+    icp_description = os.environ.get("CUSTOMER_ICP_DESCRIPTION")
 
     extra = ""
     if user_instruction:
         extra += f"\nПользовательский запрос: {user_instruction}"
     if instructions:
         extra += f"\nИнструкции супервизора: {instructions}"
+    if icp_description:
+        extra += f"\nПрофиль идеального клиента: {icp_description}"
 
     user_prompt = (
-        f"Найди 10 B2B лидов по следующему описанию целевой аудитории: "
-        f"{icp_description}{extra}"
+        f"Найди лидов по следующему описанию целевой аудитории: "
+        f"{extra}"
     )
 
     await report("🔍 <b>Scout Agent starting…</b>")
 
     try:
-        mcp_client = MultiServerMCPClient(
-            {
-                "web":   {"url": WEB_MCP_URL,   "transport": "streamable_http"},
-                "scout": {"url": SCOUT_MCP_URL, "transport": "streamable_http"},
-            }
-        )
-        tools = await mcp_client.get_tools()
-        tool_names = ", ".join(f"<code>{_esc(t.name)}</code>" for t in tools)
-        await report(f"🔧 <b>MCP tools loaded:</b> {tool_names}")
-
-        model = ChatOpenAI(model="gpt-5.4-nano", api_key=config.openai_api_key)
-
-        agent = create_agent(
-            model=model,
-            tools=tools,
-            system_prompt=SYSTEM_PROMPT,
-            response_format=ToolStrategy(ScoutOutput),
-            checkpointer=InMemorySaver(),
-        )
-
         # Unique thread per verbose run so it doesn't share state with the
         # regular pipeline checkpointer.
-        agent_config = {
-            "configurable": {"thread_id": f"{state['customer_id']}_verbose"},
-            "recursion_limit": 100,
-        }
+        agent, tools, agent_config = await build_scout_agent(
+            config, thread_id=f"{state['customer_id']}_verbose"
+        )
+        tool_names = ", ".join(f"<code>{_esc(t.name)}</code>" for t in tools)
+        await report(f"🔧 <b>MCP tools loaded:</b> {tool_names}")
 
         scout_output: ScoutOutput | None = None
 

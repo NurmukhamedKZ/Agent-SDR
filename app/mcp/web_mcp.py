@@ -32,7 +32,7 @@ async def web_search(query: str, count: int = 5) -> str:
 
     logger.info("TOOL ▶ web_search called — query=%r, count=%d", query, count)
     try:
-        n = min(max(count, 1), 10)
+        n = min(max(count, 1), 20)
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
                 f"{_base_url}/search",
