@@ -216,3 +216,92 @@ async def test_run_pipeline_respects_iteration_cap():
 
     assert call_count == MAX_ITERATIONS
     assert result["stage"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_supervisor_escalate():
+    """run_pipeline calls notify_founder when supervisor returns escalate."""
+    from app.graph.pipeline import run_pipeline
+
+    async def mock_supervisor(state, iteration, previous_retry_count=0):
+        return SupervisorDecision(
+            next_action="escalate",
+            reason="AuthKeyError detected",
+            instructions="",
+        )
+
+    async def mock_notify(customer_id, reason, errors):
+        mock_notify.reason = reason
+
+    mock_notify.reason = None
+
+    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
+         patch("app.graph.pipeline.scout_node", AsyncMock()), \
+         patch("app.graph.pipeline.writer_node", AsyncMock()), \
+         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
+         patch("app.graph.pipeline.notify_founder", mock_notify):
+        result = await run_pipeline("customer-001")
+
+    assert mock_notify.reason == "AuthKeyError detected"
+    assert result["stage"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_iteration_cap_notifies_founder():
+    """run_pipeline calls notify_founder when MAX_ITERATIONS exhausted."""
+    from app.graph.pipeline import run_pipeline
+
+    async def mock_supervisor(state, iteration, previous_retry_count=0):
+        return SupervisorDecision(next_action="scout", reason="keep going", instructions="")
+
+    async def mock_scout(state, instructions=""):
+        return state
+
+    async def mock_notify(customer_id, reason, errors):
+        mock_notify.calls.append(reason)
+
+    mock_notify.calls = []
+
+    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
+         patch("app.graph.pipeline.scout_node", mock_scout), \
+         patch("app.graph.pipeline.writer_node", AsyncMock()), \
+         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
+         patch("app.graph.pipeline.notify_founder", mock_notify):
+        result = await run_pipeline("customer-001")
+
+    assert len(mock_notify.calls) == 1
+    assert "MAX_ITERATIONS" in mock_notify.calls[0] or "iterations" in mock_notify.calls[0].lower()
+    assert result["stage"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_propagates_retry_count():
+    """run_pipeline passes previous decision's retry_count to next supervisor call."""
+    from app.graph.pipeline import run_pipeline
+
+    received_retry_counts = []
+
+    decisions = [
+        SupervisorDecision(next_action="scout", reason="try 1", instructions="", retry_count=1),
+        SupervisorDecision(next_action="done", reason="done", instructions=""),
+    ]
+    decision_iter = iter(decisions)
+
+    async def mock_supervisor(state, iteration, previous_retry_count=0):
+        received_retry_counts.append(previous_retry_count)
+        return next(decision_iter)
+
+    async def mock_scout(state, instructions=""):
+        return state
+
+    with patch("app.graph.pipeline.supervisor_node", mock_supervisor), \
+         patch("app.graph.pipeline.scout_node", mock_scout), \
+         patch("app.graph.pipeline.writer_node", AsyncMock()), \
+         patch("app.graph.pipeline.qualifier_node", AsyncMock()), \
+         patch("app.graph.pipeline.notify_founder", AsyncMock()):
+        await run_pipeline("customer-001")
+
+    # First call: previous_retry_count=0 (initial)
+    assert received_retry_counts[0] == 0
+    # Second call: previous_retry_count=1 (from first decision's retry_count)
+    assert received_retry_counts[1] == 1

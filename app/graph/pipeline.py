@@ -101,16 +101,25 @@ def _load_dependencies():
     import sys
     module = sys.modules[__name__]
     if module.supervisor_node is None:
-        from app.agents.supervisor import supervisor_node as _sv
-        from app.agents.scout import scout_node as _sc
-        from app.agents.writer import writer_node as _wr
-        from app.agents.qualifier import qualifier_node as _ql
-        from app.utils.notify import notify_founder as _nf
-        module.supervisor_node = _sv
-        module.scout_node = _sc
-        module.writer_node = _wr
-        module.qualifier_node = _ql
-        module.notify_founder = _nf
+        try:
+            from app.agents.supervisor import supervisor_node as _sv
+            from app.agents.scout import scout_node as _sc
+            from app.agents.writer import writer_node as _wr
+            from app.agents.qualifier import qualifier_node as _ql
+            from app.utils.notify import notify_founder as _nf
+            module.supervisor_node = _sv
+            module.scout_node = _sc
+            module.writer_node = _wr
+            module.qualifier_node = _ql
+            module.notify_founder = _nf
+        except Exception:
+            # Reset all sentinels so the next call retries cleanly
+            module.supervisor_node = None
+            module.scout_node = None
+            module.writer_node = None
+            module.qualifier_node = None
+            module.notify_founder = None
+            raise
 
 
 # ── Pipeline runner ───────────────────────────────────────────────────────────
@@ -140,12 +149,20 @@ async def run_pipeline(customer_id: str) -> SDRState:
         "stage": "scout",
     }
 
+    node_map = {
+        "scout":   _module.scout_node,
+        "write":   _module.writer_node,
+        "qualify": _module.qualifier_node,
+    }
+
     previous_retry_count = 0
+    completed_normally = False
 
     for iteration in range(MAX_ITERATIONS):
         if len(state["errors"]) >= MAX_ERRORS:
             logger.warning("run_pipeline: MAX_ERRORS reached, escalating")
             await _module.notify_founder(state["customer_id"], "MAX_ERRORS exceeded", state["errors"])
+            completed_normally = True
             break
 
         decision = await _module.supervisor_node(state, iteration, previous_retry_count)
@@ -157,18 +174,27 @@ async def run_pipeline(customer_id: str) -> SDRState:
         previous_retry_count = decision.retry_count
 
         if decision.next_action == "done":
+            completed_normally = True
             break
         if decision.next_action == "escalate":
             await _module.notify_founder(state["customer_id"], decision.reason, state["errors"])
+            completed_normally = True
             break
 
-        node_map = {
-            "scout":   _module.scout_node,
-            "write":   _module.writer_node,
-            "qualify": _module.qualifier_node,
-        }
-        node = node_map[decision.next_action]
+        node = node_map.get(decision.next_action)
+        if node is None:
+            state["errors"].append(f"run_pipeline: unknown action {decision.next_action!r}")
+            break
+
         state = await node(state, decision.instructions)
+
+    if not completed_normally:
+        logger.warning("run_pipeline: MAX_ITERATIONS reached without completion")
+        await _module.notify_founder(
+            state["customer_id"],
+            f"Pipeline did not complete after {MAX_ITERATIONS} iterations",
+            state["errors"],
+        )
 
     state["stage"] = "done"
     return state
