@@ -48,18 +48,27 @@ SCOUT_MCP_URL=         # optional, default http://localhost:8001/mcp
 
 This is an AI SDR (Sales Development Representative) system for B2B outreach in CIS markets (Kazakhstan, Russia) via Telegram.
 
-### Pipeline (LangGraph StateGraph)
+### Pipeline (Supervisor Loop)
 
 ```
-scout_node → writer_node → [END]
+run_pipeline(customer_id)
+  └── loop (max 10 iterations):
+        supervisor_node  ← gpt-5.4-nano decides next action
+          ├── "scout"    → scout_node(state, instructions)
+          ├── "write"    → writer_node(state, instructions)
+          ├── "qualify"  → qualifier_node(state, instructions)
+          ├── "escalate" → notify_founder + break
+          └── "done"     → break
 ```
 
-`SDRState` (TypedDict) flows through all nodes. Pydantic `BaseModel` (not `@dataclass`) is used for `Lead`, `Message`, `Response` — required for LangGraph JSON checkpointing. **All nodes must be `async def`** — Telethon is asyncio.
+`SDRState` (TypedDict) flows through all nodes. Pydantic `BaseModel` (not `@dataclass`) is used for `Lead`, `Message`, `Response`. **All nodes must be `async def`** — Telethon is asyncio.
 
-- **`app/graph/pipeline.py`** — defines `SDRState`, `Lead`, `Message`, `Response`, and `build_pipeline()`
-- **`app/agents/scout.py`** — LangGraph node; uses `MultiServerMCPClient` to connect to both MCP servers, runs a Claude Haiku agent with structured output (`ScoutOutput`) to find B2B leads
+- **`app/graph/pipeline.py`** — defines `SDRState`, `Lead`, `Message`, `Response`, `MAX_ITERATIONS=10`, `MAX_ERRORS=5`, and `run_pipeline()`
+- **`app/agents/supervisor.py`** — `supervisor_node(state, iteration, previous_retry_count)` — single `gpt-5.4-nano` call returning `SupervisorDecision`; owns routing, retry, escalation logic
+- **`app/agents/scout.py`** — finds B2B leads via `MultiServerMCPClient` + MCP tools; accepts `instructions` param injected by supervisor
 - **`app/agents/writer.py`** — stub (v1); will generate personalized outreach messages via Claude Sonnet
-- **`app/agents/qualifier.py`** — planned for Week 7+; classifies replies as interested/not_interested/question
+- **`app/agents/qualifier.py`** — stub; planned for Week 7+; classifies replies as interested/not_interested/question
+- **`app/utils/notify.py`** — `notify_founder(customer_id, reason, errors)` — standalone Telegram alert callable from any context
 
 ### MCP Servers
 
@@ -112,7 +121,7 @@ DB connection failures are the exception — let them raise so Railway auto-rest
 
 ## Key Design Decisions
 
-- **LangGraph** (not CrewAI) for orchestration
+- **Supervisor loop** (plain async, not LangGraph StateGraph) for orchestration — `gpt-5.4-nano` supervisor decides routing each iteration
 - **claude-haiku-4-5-20251001** for Scout/Qualifier (5x cheaper), **claude-sonnet-4-6** for Writer
 - Dedup leads with a single batch query `WHERE handle = ANY($1)` — not N+1 queries
 - `CUSTOMER_ICP_DESCRIPTION` env var drives Scout's search prompt (single-tenant v1 fallback)

@@ -165,7 +165,16 @@ async def run_pipeline(customer_id: str) -> SDRState:
             completed_normally = True
             break
 
-        decision = await _module.supervisor_node(state, iteration, previous_retry_count)
+        try:
+            decision = await _module.supervisor_node(state, iteration, previous_retry_count)
+        except Exception as exc:
+            reason = f"Supervisor LLM failure: {type(exc).__name__}: {exc}"
+            logger.error("run_pipeline: %s", reason)
+            state["errors"].append(reason)
+            await _module.notify_founder(state["customer_id"], reason, state["errors"])
+            completed_normally = True
+            break
+
         logger.info(
             "run_pipeline[%d]: action=%s reason=%s",
             iteration, decision.next_action, decision.reason,
@@ -183,7 +192,11 @@ async def run_pipeline(customer_id: str) -> SDRState:
 
         node = node_map.get(decision.next_action)
         if node is None:
-            state["errors"].append(f"run_pipeline: unknown action {decision.next_action!r}")
+            reason = f"Supervisor returned unknown action {decision.next_action!r}"
+            logger.error("run_pipeline: %s", reason)
+            state["errors"].append(reason)
+            await _module.notify_founder(state["customer_id"], reason, state["errors"])
+            completed_normally = True
             break
 
         state = await node(state, decision.instructions)
