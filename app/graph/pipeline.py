@@ -81,6 +81,7 @@ class Response(BaseModel):
 
 class SDRState(TypedDict):
     customer_id: str
+    thread_id: str
     leads: list[Lead]
     messages: list[Message]
     responses: list[Response]

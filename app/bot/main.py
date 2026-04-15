@@ -64,6 +64,7 @@ async def main() -> None:
 async def _setup_commands(bot: Bot) -> None:
     commands = [
         BotCommand(command="start",    description="Начать / инструкция"),
+        BotCommand(command="new_chat", description="Начать новый чат (сбросить память агентов)"),
         BotCommand(command="channels", description="Выбрать каналы для мониторинга"),
         BotCommand(command="scout",    description="Запустить поиск лидов"),
         BotCommand(command="status",   description="Текущая конфигурация"),

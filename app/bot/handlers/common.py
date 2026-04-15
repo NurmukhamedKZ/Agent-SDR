@@ -18,6 +18,7 @@ async def cmd_start(message: Message) -> None:
     await message.answer(
         "👋 <b>SDR Agent — панель управления</b>\n\n"
         "Команды:\n"
+        "  /new_chat — начать новый чат (сбросить память агентов)\n"
         "  /channels — выбрать каналы для мониторинга\n"
         "  /scout    — запустить Scout Agent (найти лиды)\n"
         "  /status   — текущая конфигурация\n"

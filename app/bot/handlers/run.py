@@ -1,27 +1,39 @@
 """
-Free-text message handler — runs the full SDR pipeline with verbose output.
+Free-text message handler — runs the full SDR pipeline with live status updates.
 
-Every supervisor decision, tool call, tool result, and subagent output is
-streamed back to the Telegram chat as individual messages, mirroring the
-visibility that tool_tester.py provides in the Streamlit UI.
+The user sends any non-command text (e.g. "Find IT companies in Almaty").
+run_sdr_pipeline() is called with a status_callback that forwards progress
+messages to the Telegram chat as the supervisor calls its scout/writer tools.
 
-Usage: just send any non-command text to the bot.
+Usage: send any non-command text to the bot.
 """
-import json
 import logging
-import os
-from typing import Awaitable, Callable
+import uuid
 
 from aiogram import F, Router
+from aiogram.filters import Command
 from aiogram.types import Message
-from langchain_core.messages import HumanMessage
 
-from app.agents.supervisor import supervisor_node
+from app.agents.supervisor import run_sdr_pipeline
 from app.config import get_config
-from app.graph.pipeline import Lead, SDRState, MAX_ERRORS, MAX_ITERATIONS
 
 logger = logging.getLogger(__name__)
 router = Router(name="run")
+
+# ── Thread ID management ──────────────────────────────────────────────────────
+
+_current_thread_id: str = uuid.uuid4().hex
+
+
+def get_thread_id() -> str:
+    return _current_thread_id
+
+
+def reset_thread_id() -> str:
+    global _current_thread_id
+    _current_thread_id = uuid.uuid4().hex
+    return _current_thread_id
+
 
 _MAX_MSG = 3800  # safe Telegram limit (4096 - buffer)
 
@@ -48,108 +60,52 @@ async def _send(message: Message, text: str) -> None:
             logger.warning("Failed to send chunk to Telegram: %s", exc)
 
 
-# ── Handler ───────────────────────────────────────────────────────────────────
+# ── Handlers ──────────────────────────────────────────────────────────────────
+
+@router.message(Command("new_chat"))
+async def cmd_new_chat(message: Message) -> None:
+    """Generate a new thread_id, starting a fresh conversation context."""
+    new_id = reset_thread_id()
+    await message.answer(
+        f"🔄 <b>New chat started</b>\n"
+        f"Thread: <code>{new_id}</code>\n\n"
+        "Supervisor and Scout agents will use fresh conversation memory.\n"
+        "Send any text to begin the pipeline.",
+        parse_mode="HTML",
+    )
+
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def handle_run_message(message: Message) -> None:
-    """Receive any plain text and run the full SDR pipeline with verbose output."""
+    """Receive any plain text and run the full SDR pipeline with live updates."""
     config = get_config()
     user_instruction = (message.text or "").strip()
 
-    report: Callable[[str], Awaitable[None]] = lambda text: _send(message, text)
+    async def report(text: str) -> None:
+        await _send(message, text)
 
     await report(
         f"▶️ <b>Pipeline started</b>\n"
         f"Instruction: <i>{_esc(_truncate(user_instruction, 200))}</i>"
     )
 
-    state: SDRState = {
-        "customer_id": config.customer_id,
-        "leads": [],
-        "messages": [],
-        "responses": [],
-        "errors": [],
-        "stage": "scout",
-    }
-
-    previous_retry_count = 0
-    completed_normally = False
-
-    for iteration in range(MAX_ITERATIONS):
-        # ── Error guard ───────────────────────────────────────────────────────
-        if len(state["errors"]) >= MAX_ERRORS:
-            await report(f"⛔ <b>MAX_ERRORS ({MAX_ERRORS}) reached — stopping pipeline.</b>")
-            completed_normally = True
-            break
-
-        # ── Supervisor ────────────────────────────────────────────────────────
-        await report(f"🤖 <b>Supervisor</b> [iter {iteration}] — deciding next action…")
-        try:
-            decision = await supervisor_node(state, iteration, previous_retry_count)
-        except Exception as exc:
-            await report(
-                f"❌ <b>Supervisor LLM failed:</b>\n"
-                f"<code>{_esc(_truncate(str(exc), 300))}</code>"
-            )
-            state["errors"].append(f"Supervisor LLM failure: {type(exc).__name__}: {exc}")
-            completed_normally = True
-            break
-
-        await report(
-            f"🧠 <b>Supervisor decision</b> [iter {iteration}]\n"
-            f"Action:       <code>{_esc(decision.next_action)}</code>\n"
-            f"Reason:       {_esc(_truncate(decision.reason, 200))}\n"
-            f"Instructions: {_esc(_truncate(decision.instructions, 200))}\n"
-            f"Retry count:  {decision.retry_count}"
-        )
-
-        previous_retry_count = decision.retry_count
-
-        if decision.next_action == "done":
-            await report("✅ <b>Pipeline complete.</b>")
-            completed_normally = True
-            break
-
-        if decision.next_action == "escalate":
-            await report(f"🚨 <b>Escalating:</b> {_esc(_truncate(decision.reason, 300))}")
-            completed_normally = True
-            break
-
-        # ── Route to node ─────────────────────────────────────────────────────
-        if decision.next_action == "scout":
-            state = await _run_scout_verbose(
-                state, decision.instructions, user_instruction, report, config
-            )
-
-        elif decision.next_action == "write":
-            await report("✍️ <b>Writer Agent</b> (stub — Week 5–6)")
-            from app.agents.writer import writer_node
-            state = await writer_node(state, decision.instructions)
-
-        elif decision.next_action == "qualify":
-            await report("🔎 <b>Qualifier Agent</b> (stub — Week 7+)")
-            from app.agents.qualifier import qualifier_node
-            state = await qualifier_node(state, decision.instructions)
-
-        else:
-            await report(f"⚠️ Unknown supervisor action: <code>{_esc(decision.next_action)}</code>")
-            state["errors"].append(f"Unknown supervisor action: {decision.next_action!r}")
-            completed_normally = True
-            break
-
-    if not completed_normally:
-        await report(
-            f"⏱ <b>MAX_ITERATIONS ({MAX_ITERATIONS}) reached without completion.</b>"
-        )
+    state = await run_sdr_pipeline(
+        customer_id=config.customer_id,
+        user_instruction=user_instruction,
+        status_callback=report,
+        thread_id=get_thread_id(),
+    )
 
     # ── Final summary ─────────────────────────────────────────────────────────
     leads = state.get("leads", [])
+    messages_sent = state.get("messages", [])
     errors = state.get("errors", [])
 
     summary_lines = [
-        f"📊 <b>Pipeline summary</b>",
-        f"Leads found: <b>{len(leads)}</b>",
-        f"Errors:      <b>{len(errors)}</b>",
+        "📊 <b>Pipeline summary</b>",
+        f"Leads found:    <b>{len(leads)}</b>",
+        f"Messages sent:  <b>{len(messages_sent)}</b>",
+        f"Errors:         <b>{len(errors)}</b>",
     ]
 
     if leads:
@@ -170,130 +126,3 @@ async def handle_run_message(message: Message) -> None:
             summary_lines.append(f"<i>… and {len(errors) - 5} more</i>")
 
     await report("\n".join(summary_lines))
-
-
-# ── Verbose Scout ─────────────────────────────────────────────────────────────
-
-async def _run_scout_verbose(
-    state: SDRState,
-    instructions: str,
-    user_instruction: str,
-    report: Callable[[str], Awaitable[None]],
-    config,
-) -> SDRState:
-    """
-    Re-implements scout_node with astream_events so every tool call and
-    tool result is reported back to the Telegram chat in real time.
-    """
-    from app.agents.scout import ScoutOutput, build_scout_agent
-
-    icp_description = os.environ.get("CUSTOMER_ICP_DESCRIPTION")
-
-    extra = ""
-    if user_instruction:
-        extra += f"\nПользовательский запрос: {user_instruction}"
-    if instructions:
-        extra += f"\nИнструкции супервизора: {instructions}"
-    if icp_description:
-        extra += f"\nПрофиль идеального клиента: {icp_description}"
-
-    user_prompt = (
-        f"Найди лидов по следующему описанию целевой аудитории: "
-        f"{extra}"
-    )
-
-    await report("🔍 <b>Scout Agent starting…</b>")
-
-    try:
-        # Unique thread per verbose run so it doesn't share state with the
-        # regular pipeline checkpointer.
-        agent, tools, agent_config = await build_scout_agent(
-            config, thread_id=f"{state['customer_id']}_verbose"
-        )
-        tool_names = ", ".join(f"<code>{_esc(t.name)}</code>" for t in tools)
-        await report(f"🔧 <b>MCP tools loaded:</b> {tool_names}")
-
-        scout_output: ScoutOutput | None = None
-
-        async for event in agent.astream_events(
-            {"messages": [HumanMessage(content=user_prompt)]},
-            config=agent_config,
-            version="v2",
-        ):
-            kind = event.get("event", "")
-            name = event.get("name", "")
-            data = event.get("data", {})
-
-            if kind == "on_tool_start":
-                tool_input = data.get("input", {})
-                input_str = _truncate(
-                    json.dumps(tool_input, ensure_ascii=False), 300
-                )
-                await report(
-                    f"🔧 <b>Tool call:</b> <code>{_esc(name)}</code>\n"
-                    f"Input: <code>{_esc(input_str)}</code>"
-                )
-
-            elif kind == "on_tool_end":
-                output = data.get("output", "")
-                output_str = _truncate(str(output), 500)
-                await report(
-                    f"📤 <b>Tool result:</b> <code>{_esc(name)}</code>\n"
-                    f"<pre>{_esc(output_str)}</pre>"
-                )
-
-            elif kind == "on_chat_model_start":
-                # Show which model is thinking (skip streaming tokens — too noisy)
-                model_name = (
-                    event.get("metadata", {}).get("ls_model_name", name) or name
-                )
-                await report(f"💭 <b>LLM thinking:</b> <code>{_esc(model_name)}</code>")
-
-            elif kind == "on_chain_end" and name == "LangGraph":
-                # Top-level graph completion — grab structured response
-                output = data.get("output", {})
-                if isinstance(output, dict) and "structured_response" in output:
-                    scout_output = output["structured_response"]
-
-    except Exception as exc:
-        msg = f"scout_node error: {type(exc).__name__}: {exc}"
-        logger.error(msg, exc_info=True)
-        state["errors"].append(msg)
-        await report(f"❌ <b>Scout error:</b>\n<code>{_esc(_truncate(str(exc), 400))}</code>")
-        return state
-
-    if scout_output is None:
-        msg = "scout_node error: structured_response not found in agent output"
-        logger.error(msg)
-        state["errors"].append(msg)
-        await report(f"❌ <b>Scout error:</b> <code>{_esc(msg)}</code>")
-        return state
-
-    # ── Convert LeadOutput → Lead, dedup ──────────────────────────────────────
-    existing_contacts: set[str] = {
-        lead.telegram_handle.lower() for lead in state.get("leads", [])
-    }
-    new_leads: list[Lead] = []
-    for lo in scout_output.leads:
-        contact_key = lo.contact.lower()
-        if contact_key in existing_contacts:
-            continue
-        existing_contacts.add(contact_key)
-        desc = lo.description[:300] + "…" if len(lo.description) > 300 else lo.description
-        new_leads.append(
-            Lead(
-                company_name=lo.company_name,
-                telegram_handle=lo.contact,
-                description=desc,
-                source=lo.source,
-            )
-        )
-
-    state["leads"] = list(state.get("leads", [])) + new_leads
-    state["stage"] = "write"
-
-    await report(
-        f"✅ <b>Scout done</b>\n"
-        f"New leads: <b>{len(new_leads)}</b> · Total: <b>{len(state['leads'])}</b>"
-    )
-    return state

@@ -161,8 +161,9 @@ async def scout_node(state: SDRState, instructions: str = "") -> SDRState:
     user_prompt = f"Найди 10 B2B лидов по следующему описанию целевой аудитории: {icp_description}{extra}"
 
     try:
+        scout_thread_id = state["thread_id"] + "_scout"
         agent, _tools, agent_config = await build_scout_agent(
-            config, thread_id=state["customer_id"]
+            config, thread_id=scout_thread_id
         )
 
         result = await agent.ainvoke(
