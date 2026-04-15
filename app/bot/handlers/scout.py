@@ -71,7 +71,7 @@ async def cmd_scout(message: Message) -> None:
     }
 
     try:
-        result = await scout_node(state)
+        result = await scout_node(state, instructions="")
     except Exception as exc:
         logger.exception("scout_node raised unexpectedly")
         await status_msg.edit_text(
